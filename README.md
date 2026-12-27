@@ -14,14 +14,18 @@ The public DeePHF workflow supports four native PySCF reference families:
 | --- | --- | --- | --- |
 | RHF | Converged closed-shell molecular RHF | Yes | Yes |
 | UHF | Converged open-shell molecular UHF | Yes | Yes |
-| RKS | Converged closed-shell pure-LDA RKS | Yes | Yes |
-| UKS | Converged open-shell pure-LDA UKS | Yes | Yes |
+| RKS | Converged closed-shell pure-LDA RKS (CPU); GPU4PySCF DF-RKS (incl. hybrid XC + D3BJ) | Yes | Yes |
+| UKS | Converged open-shell pure-LDA UKS (CPU); GPU4PySCF DF-UKS (incl. hybrid XC + D3BJ) | Yes | Yes |
 
 The `direct` backend constructs the complete coordinate-wise first-order density and relaxed descriptor response. The `zvector` backend solves one correction-specific transpose response equation for each scalar correction energy. Both backends include occupied-virtual response and AO-metric contributions, and the RKS and UKS backends also include finite-grid coordinate and weight response.
 
-The accepted RKS and UKS tier uses normalized `LDA_X + LDA_C_VWN`, native LibXC 7.0.0, and the characterized deterministic unpruned atom-centered grid configured by the public workflow.
+The strict CPU RKS and UKS tier uses normalized `LDA_X + LDA_C_VWN`, native LibXC 7.0.0, and the characterized deterministic unpruned atom-centered grid configured by the public workflow.
 
-For reactive scans with GPU4PySCF DF-RKS or DF-UKS references, `method.gradient(backend="zvector")` includes auxiliary-basis and integration-grid response. Reuse a `deepks.deephf.state_tracker.StateTracker` in `method.state_diagnostics(tracker=tracker)` across geometries to monitor natural-orbital occupations, occupied-subspace continuity, and ⟨S²⟩ for nonzero molecular spin. Pass the lowest orbital-Hessian eigenvalue as `lam_min` to flag a near-singular or unstable state.
+For GPU4PySCF DF-RKS or DF-UKS references (constructed via `deepks.deephf.gpu_df_ks.build_gpu_df_ks_reference`, defaulting to `xc="wb97x"`, `disp="d3bj"`, `auxbasis="def2-svp-jkfit"`, and an unpruned `(75, 302)` grid with multi-stage SCF recovery), `method.gradient(backend="zvector")` solves the orbital adjoint on GPU with auxiliary-basis, integration-grid, and XC-kernel memoization support:
+
+- **Direct nuclear $H_1$ contraction (`direct_h1`)** avoids storing $3N$ Fock perturbation matrices on GPU. Native GPU4PySCF DF references without nonlocal correlation use it by default, evaluating Coulomb and exchange by polarization and XC by central density differences at fixed geometry. Pass `direct_h1=False` to use explicit `make_h1` or `direct_h1=True` to require direct contraction. NLC/VV10 functionals default to `make_h1` to preserve reference-density grid screening and raise `DeePHFCapabilityError` if `direct_h1=True`.
+- **Opt-in response grids (`response_grid`, `cphf_grid`)**: Default to `None` (the primary SCF grid). `response_grid` sets the quadrature for both `make_h1` and `vind`, whereas `cphf_grid` overrides `vind` alone (accepting `None`, a grid level `0–9`, or a `(n_rad, n_ang)` tuple), alongside `cphf_tolerance` (default `<= 1e-10`).
+- **Electronic-state diagnostics (`StateTracker`)**: Reuse a `deepks.deephf.state_tracker.StateTracker` in `method.state_diagnostics(tracker=tracker)` across geometries to monitor natural-orbital occupations, occupied-subspace continuity, and ⟨S²⟩ (including broken-symmetry singlets) via a fused occupied-SVD audit for orthonormal integer determinants. Set `overlap_mode` to `"cartesian"` (default), `"lowdin"`, or `"auto"`, and pass the lowest orbital-Hessian eigenvalue as `lam_min` to flag a near-singular or unstable state. Löwdin overlaps require matching atom order and AO basis. Automatic mode switches to Löwdin above `auto_lowdin_disp_A=0.10` Å only when both match.
 
 The public inference result contains:
 
@@ -202,6 +206,31 @@ mean correction and solves one adjoint per state. The ASE template supplies the
 basis, charge and spin. Each accepted geometry seeds the next SCF. For a batch
 of files, use `--ensemble-files seed1.pth seed2.pth --backend zvector` in
 place of a single checkpoint.
+
+For a `SpinCorrNet` or `SpinEnsemble` on a GPU4PySCF DF-RKS/UKS reference
+(such as hybrid DFT with dispersion), pass the converged GPU reference to
+`make_deephf` and drive ASE through `DeePHFCalculator`:
+
+```python
+from deepks.deephf import DeePHFCalculator, make_deephf
+from deepks.deephf.gpu_df_ks import build_gpu_df_ks_reference
+from deepks.model import SpinCorrNet, SpinEnsemble
+
+ensemble = SpinEnsemble([SpinCorrNet.load(path) for path in paths])
+reference = build_gpu_df_ks_reference(mol)  # defaults to DF-wB97X + D3BJ, unpruned (75, 302)
+method = make_deephf(
+    reference,
+    ensemble,
+    adjoint_options={"direct_h1": True, "cphf_grid": 1, "cphf_tolerance": 1e-6},
+)
+energy = method.kernel()                   # Hartree, with averaged elemental offsets
+forces = method.forces(backend="zvector")  # Hartree/Bohr, one shared adjoint solve
+atoms.calc = DeePHFCalculator(method, backend="zvector")
+```
+
+Set `direct_h1=False, cphf_grid=None, cphf_tolerance=1e-10` (in `adjoint_options`
+or per call via `method.forces(backend="zvector", ...)`) for the explicit-`make_h1`,
+primary-grid reference path.
 
 The CLI uses the same gradient through
 `deepks deephf --density-fit --reference uhf --model-file B.pth --basis def2-svp --backend zvector --systems cation.xyz`.
@@ -468,7 +497,7 @@ Use each subcommand's `--help` output and the matching example configuration for
 
 Strict analytic-force inference requires an exact native molecular PySCF reference, a converged Aufbau state, complete real canonical orbitals, finite double-precision densities and model state, occupied and virtual spaces, a compatible fixed projector, a differentiable descriptor spectrum, and a stable, finite, well-conditioned response operator.
 
-RHF and UHF use all-electron spherical molecular references with symmetry disabled. The RKS and UKS tiers additionally bind the normalized pure-LDA functional, LibXC version, NumInt settings, finite atom-centered grid, Becke partition, grid weights, and grid-response derivatives.
+RHF and UHF use all-electron spherical molecular references with symmetry disabled. The strict CPU RKS and UKS tiers additionally bind the normalized pure-LDA functional, LibXC version, NumInt settings, finite atom-centered grid, Becke partition, grid weights, and grid-response derivatives. On GPU, the DF-RKS/UKS Z-vector path supports general and hybrid functionals with optional empirical dispersion, auxiliary-basis response, and moving-grid response. It uses explicit `make_h1` for NLC/VV10 functionals or when `direct_h1=False`.
 
 The direct and Z-vector backends independently check equation residuals and reconstruction identities. A response, adjoint, model, projector, descriptor, convergence, provenance, or numerical-conditioning failure raises an explicit error and does not fall back to a partial gradient.
 
