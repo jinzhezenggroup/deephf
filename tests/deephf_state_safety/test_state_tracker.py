@@ -92,6 +92,10 @@ def _assert_fused_parity(reference, monkeypatch):
         np.testing.assert_allclose(somo, occupations[minor], atol=1e-12, rtol=0)
 
 
+def test_native_df_inherits_fused_diagnostics(reference, monkeypatch):
+    _assert_fused_parity(reference.density_fit(), monkeypatch)
+
+
 def test_spin_and_uno_against_pyscf(reference, monkeypatch):
     _assert_fused_parity(reference, monkeypatch)
     entry = StateTracker().record(reference)
@@ -337,6 +341,27 @@ def test_uno_clips_singular_and_weak_pivots(h2, small, monkeypatch):
     assert result["n_LUNO"] == 0.2
 
 
+def test_uno_clips_nearly_dependent_aos_despite_large_pivots(h2):
+    metric = np.array([[1., 1. - 6e-13], [1. - 6e-13, 1.]])
+    density = 1e11 * np.array([[1., -1.], [-1., 1.]]) + 0.47 * np.ones((2, 2))
+    assert np.min(np.diag(np.linalg.cholesky(metric))) > 1e-6
+    root = state_tracker._symmetric_root(metric)
+    expected = state_tracker.compute_uno_diagnostics(h2, root.T @ density @ root, 0, ovlp=np.eye(2))
+    result = state_tracker.compute_uno_diagnostics(h2, density, 0, ovlp=metric)
+    assert result == expected
+    assert result["n_LUNO"] == pytest.approx(0.2, abs=1e-4)
+    assert result["single_ref_healthy"] is False
+
+
+@pytest.mark.parametrize("estimate", [(1., 1), (np.nan, 0), (1e-10, 0)])
+def test_uno_falls_back_on_unreliable_condition_estimate(h2, monkeypatch, estimate):
+    root = Mock(wraps=state_tracker._symmetric_root)
+    monkeypatch.setattr(state_tracker, "_symmetric_root", root)
+    monkeypatch.setattr(state_tracker, "dpocon", Mock(return_value=estimate))
+    state_tracker.compute_uno_diagnostics(h2, np.eye(2), 0, ovlp=np.eye(2))
+    root.assert_called_once()
+
+
 @pytest.mark.parametrize("case", ["nonorthogonal", "fractional", "spin_square", "make_rdm1"])
 def test_fused_path_respects_general_references(h2, monkeypatch, case):
     candidate = scf.UHF(h2).run()
@@ -356,6 +381,48 @@ def test_fused_path_respects_general_references(h2, monkeypatch, case):
     fallback.assert_called_once_with(candidate)
     assert result["uno"] == expected
     assert result["s2"] == candidate.spin_square()[0]
+
+
+class _CustomSpin(scf.uhf.UHF):
+    def spin_square(self):
+        return 0.8, 1.0
+
+
+class _CustomDensity(scf.uhf.UHF):
+    def make_rdm1(self):
+        # One electron per spatial orbital, with the original MOs unchanged.
+        coeff = self.mo_coeff[0]
+        return coeff @ coeff.T
+
+
+class _CustomUHF(_CustomSpin, _CustomDensity):
+    pass
+
+
+@pytest.mark.parametrize("subclass, s2, luno", [
+    (_CustomUHF, 0.8, 1.0), (_CustomSpin, 0.8, 0.0), (_CustomDensity, 0.0, 1.0),
+])
+def test_fused_path_respects_subclass_diagnostics(h2, monkeypatch, subclass, s2, luno):
+    reference = scf.UHF(h2).run()
+    tracker = StateTracker()
+    first = tracker.record(reference)
+    candidate = reference.view(subclass)
+    monkeypatch.setattr(state_tracker, "_determinant_diagnostics", Mock(side_effect=AssertionError))
+    if s2:
+        with pytest.raises(RootContinuityError, match="s2_jump"):
+            tracker.record(candidate, require_continuity=True)
+        assert tracker.history == [first]
+    result = tracker.record(candidate)
+    assert result["s2"] == s2
+    assert result["uno"]["n_LUNO"] == luno
+    assert result["uno"]["single_ref_healthy"] is (luno == 0.0)
+    assert any(w.startswith("s2_jump(") for w in result["warnings"]) == bool(s2)
+
+
+def test_fused_path_respects_replaced_native_method(h2, monkeypatch):
+    reference = scf.UHF(h2).run()
+    monkeypatch.setattr(scf.uhf.UHF, "spin_square", lambda self: (0.8, 1.0))
+    assert state_tracker.compute_state_diagnostics(reference)["s2"] == 0.8
 
 
 def _translated(reference, distance):
@@ -424,13 +491,48 @@ def test_lowdin_rejects_rank_and_ao_mismatch(h2):
     with pytest.raises(ValueError, match="occupied channel"):
         compare(*original, h2, reference.mo_coeff, np.zeros_like(reference.mo_occ))
     larger = scf.RHF(gto.M(atom=h2.atom, basis="6-31g", verbose=0)).run()
-    with pytest.raises(ValueError, match="AO count"):
+    with pytest.raises(ValueError, match="matching atom order and AO basis"):
         compare(*original, larger.mol, larger.mo_coeff, larger.mo_occ)
     tracker = StateTracker(overlap_mode="lowdin")
     first = tracker.record(reference)
-    with pytest.raises(ValueError, match="AO count"):
+    with pytest.raises(ValueError, match="matching atom order and AO basis"):
         tracker.record(larger)
     assert tracker.history == [first]
+
+
+@pytest.mark.parametrize("change", ["atom_order", "exponents", "coefficients"])
+def test_lowdin_requires_corresponding_aos_even_with_equal_counts(change):
+    if change == "atom_order":
+        previous = gto.M(atom="He 0 0 0; H 0 0 4", basis="sto-3g", charge=1, verbose=0)
+        current = gto.M(atom="H 0 0 4; He 0 0 0", basis="sto-3g", charge=1, verbose=0)
+    else:
+        # Translate beyond the automatic threshold while preserving AO labels.
+        basis = {"H": [[0, [1., 1.], [0.4, 0.5]]]}
+        changed = [0.7, 1.] if change == "exponents" else [1., 0.7]
+        previous = gto.M(atom="H 0 0 0; H 0 0 0.8", basis=basis, verbose=0)
+        current = gto.M(atom="H 0 0 0.2; H 0 0 1", basis={"H": [[0, changed, [0.4, 0.5]]]}, verbose=0)
+        assert previous.ao_labels(fmt=False) == current.ao_labels(fmt=False)
+    assert previous.nao_nr() == current.nao_nr()
+    a, b = scf.RHF(previous).run(), scf.RHF(current).run()
+    args = previous, a.mo_coeff, a.mo_occ, current, b.mo_coeff, b.mo_occ
+    cartesian = occupied_subspace_min_sigma(*args)
+    if change == "atom_order":
+        assert cartesian == pytest.approx(1., abs=1e-10)
+    else:
+        assert cartesian < 0.99
+    auto = StateTracker(overlap_mode="auto")
+    auto.record(a)
+    entry = auto.record(b, require_continuity=True)
+    assert entry["min_sigma_occ"] == round(cartesian, 5)
+    assert not entry["warnings"]
+
+    lowdin = StateTracker(overlap_mode="lowdin")
+    first = lowdin.record(a)
+    with pytest.raises(ValueError, match="matching atom order and AO basis"):
+        lowdin.record(b)
+    assert lowdin.history == [first]
+    with pytest.raises(ValueError, match="matching atom order and AO basis"):
+        state_tracker.occupied_subspace_lowdin_min_sigma(*args)
 
 
 def test_gpu_zvector_driver_forwards_backend_and_options():

@@ -887,9 +887,11 @@ class GPUDeePHF:
     ):
         """Build an analytic gradient driver.
 
-        Z-vector gradients contract H1 directly for GPU4PySCF DF references,
-        using a central density difference for XC and NLC. Set direct_h1=False
-        to use make_h1, or True to require the DF contraction.
+        Z-vector gradients contract H1 directly for native GPU4PySCF DF
+        references without nonlocal correlation, using a central density
+        difference for XC. Set direct_h1=False to use explicit make_h1 or
+        True to require direct contraction. NLC/VV10 functionals default to
+        make_h1 and raise DeePHFCapabilityError if direct_h1=True.
         For KS Z-vector gradients, response_grid selects the quadrature for
         H1 and vind. An explicit cphf_grid overrides it for vind alone.
         Each accepts a grid level (0–9), a (radial, angular) point-count tuple,

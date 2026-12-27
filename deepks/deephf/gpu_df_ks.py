@@ -554,10 +554,21 @@ def _validate_direct_h1(options):
         raise ValueError("GPU zvector direct_h1 must be a bool")
 
 
+_DIRECT_H1_NLC_ERROR = "direct_h1=True is unsupported for nonlocal correlation (NLC/VV10) functionals"
+
+
 def _use_direct_h1(reference, hessian, options):
     """Only native DF drivers expose the gradient kernels needed for contraction."""
     requested = options.get("direct_h1")
     if requested is False:
+        return False
+    do_nlc = getattr(reference, "do_nlc", None)
+    uses_nlc = bool(do_nlc()) if callable(do_nlc) else False
+    if uses_nlc:
+        # GPU4PySCF screens each perturbed NLC density separately. Only make_h1
+        # keeps the reference density mask fixed across the derivative.
+        if requested is True:
+            raise DeePHFCapabilityError(_DIRECT_H1_NLC_ERROR)
         return False
     fitting = getattr(getattr(hessian, "base", None), "with_df", None)
     supported = (
@@ -607,22 +618,34 @@ def _df_jk_zvector_contraction(reference, dm_plus, dm_minus, scale, *, restricte
 
 def _xc_energy_gradient(gradient, dm, *, restricted):
     """Match the orbital and moving-grid weights of GPU4PySCF's DF energy_ee."""
+    reference = gradient.base
+    if reference.do_nlc():
+        raise DeePHFCapabilityError(_DIRECT_H1_NLC_ERROR)
+
     import cupy
     from gpu4pyscf.grad import rks, uks
 
     backend = rks if restricted else uks
-    reference = gradient.base
     get_exc = backend.get_exc_full_response if gradient.grid_response else backend.get_exc
     grid, orbital = get_exc(reference._numint, gradient.mol, gradient.grids, reference.xc, dm)
     result = 2 * cupy.asarray(orbital)
     if gradient.grid_response:
         result = result + cupy.asarray(grid)
-    if reference.do_nlc():
-        orbital, grid = backend._get_denlc(gradient, gradient.mol, dm)
-        result += 2 * cupy.asarray(orbital)
-        if gradient.grid_response:
-            result += cupy.asarray(grid)
     return result
+
+
+def _compact_jk_factors(dm):
+    """Factor an indefinite restricted density without dropping small eigenvalues."""
+    import cupy
+
+    eigvals, eigvecs = cupy.linalg.eigh(dm)
+    keep = cupy.flatnonzero(eigvals)
+    if keep.size == 0:
+        zeros = cupy.zeros((dm.shape[0], 1), dtype=dm.dtype)
+        return zeros, zeros
+    eigvals, eigvecs = eigvals[keep], eigvecs[:, keep]
+    mag = cupy.sqrt(cupy.abs(eigvals))
+    return eigvecs * mag, eigvecs * (cupy.sign(eigvals) * mag)
 
 
 def _direct_h1_zvector_contraction(
@@ -664,9 +687,14 @@ def _direct_h1_zvector_contraction(
 
     def jk_density(step):
         """Exact signed factors avoid eigenvalue truncation for indefinite D0 ± a dZ."""
+        dm = dm0 + step * dz
+        # GPU4PySCF's restricted DF gradient buffer holds at most nao columns.
+        if restricted and 2 * max_occ > occupied.shape[0]:
+            left, right = _compact_jk_factors(dm)
+            return tag_array(dm, factor_l=left, factor_r=right)
         mixed = 0.5 * (weight * occupied + step * virtual_z)
         return tag_array(
-            dm0 + step * dz,
+            dm,
             factor_l=cupy.concatenate((occupied, mixed), axis=-1),
             factor_r=cupy.concatenate((mixed, occupied), axis=-1),
         )

@@ -16,6 +16,7 @@ from typing import List, Optional
 
 import numpy as np
 from pyscf import gto
+from scipy.linalg.lapack import dpocon
 
 from deepks.gpu import as_numpy
 
@@ -36,6 +37,22 @@ def _symmetric_root(ovlp):
     return (eigvecs * np.sqrt(np.clip(eigvals, 1e-12, None))) @ eigvecs.T
 
 
+def _uno_factor(ovlp):
+    """Use Cholesky only when the overlap spectrum is safely above the clip."""
+    try:
+        factor = np.linalg.cholesky(ovlp)
+    except np.linalg.LinAlgError:
+        factor = None
+    if factor is not None:
+        # Individual pivots can miss near dependence. Estimate 1 / ||S^-1||_1
+        # and keep a 100-fold margin above the symmetric root's 1e-12 floor.
+        anorm = float(np.linalg.norm(ovlp, 1))
+        rcond, info = dpocon(factor, anorm, uplo="L")
+        if info == 0 and np.isfinite(rcond) and rcond * anorm > 1e-10:
+            return factor
+    return _symmetric_root(ovlp)
+
+
 def compute_uno_diagnostics(
     mol: gto.Mole, density, spin: int, *, max_pair_dev_warn: float = 0.15,
     ovlp: Optional[np.ndarray] = None,
@@ -46,13 +63,7 @@ def compute_uno_diagnostics(
         raise ValueError("the AO density must be real and finite")
     dm = np.asarray(dm, dtype=np.float64)
     ovlp = _overlap(mol) if ovlp is None else np.asarray(ovlp, dtype=np.float64)
-    # Any factor F F.T = S gives the same spectrum; retain clipping for weak pivots.
-    try:
-        factor = np.linalg.cholesky(ovlp)
-    except np.linalg.LinAlgError:
-        factor = None
-    if factor is None or np.min(np.diag(factor)) <= 1e-6:
-        factor = _symmetric_root(ovlp)
+    factor = _uno_factor(ovlp)
     p_tot = dm if dm.ndim == 2 else (dm[0] + dm[1])
     no_mat = factor.T @ p_tot @ factor
     no_mat = 0.5 * (no_mat + no_mat.T)
@@ -123,10 +134,29 @@ def _determinant_diagnostics(mol, occupied, occ, ovlp):
     return s2, 1.0 + minimum, 1.0 if n_unpaired else None, 1.0 - minimum, excess
 
 
+def _uses_native_method(reference, name: str) -> bool:
+    """Allow DF wrappers that inherit a native method, but respect overrides."""
+    if name in getattr(reference, "__dict__", {}):
+        return False
+    prefixes = ("pyscf.scf.", "pyscf.dft.", "gpu4pyscf.scf.", "gpu4pyscf.dft.")
+    for owner in type(reference).__mro__:
+        if name in owner.__dict__:
+            module = getattr(owner.__dict__[name], "__module__", owner.__module__)
+            return (
+                owner.__module__.startswith(prefixes)
+                and isinstance(module, str)
+                and module.startswith(prefixes)
+            )
+    return False
+
+
 def _state_diagnostics(reference, occupied, occ, ovlp, lam_min, max_pair_dev_warn):
     raw = None
-    overrides = getattr(reference, "__dict__", {})
-    if getattr(reference, "converged", True) and not {"spin_square", "make_rdm1"}.intersection(overrides):
+    if (
+        getattr(reference, "converged", True)
+        and _uses_native_method(reference, "spin_square")
+        and _uses_native_method(reference, "make_rdm1")
+    ):
         raw = _determinant_diagnostics(reference.mol, occupied, occ, ovlp)
     if raw is None:
         s2 = compute_spin_square(reference)
@@ -161,6 +191,26 @@ def occupied_subspace_min_sigma(
     return float(min(occupied_subspace_overlaps(mol_prev, previous, mol_curr, current)))
 
 
+def _same_ao_layout(mol_a: gto.Mole, mol_b: gto.Mole) -> bool:
+    """Check atom and shell correspondence independently of nuclear positions."""
+    if (
+        mol_a.natm != mol_b.natm
+        or mol_a.nao_nr() != mol_b.nao_nr()
+        or bool(mol_a.cart) != bool(mol_b.cart)
+        or not np.array_equal(mol_a.atom_charges(), mol_b.atom_charges())
+        or mol_a.ao_labels(fmt=False) != mol_b.ao_labels(fmt=False)
+        or mol_a._bas.shape != mol_b._bas.shape
+        or not np.array_equal(mol_a._bas[:, :4], mol_b._bas[:, :4])
+    ):
+        return False
+    # AO labels do not encode the radial functions of a contracted shell.
+    return all(
+        np.allclose(mol_a.bas_exp(i), mol_b.bas_exp(i), rtol=0, atol=1e-12)
+        and np.allclose(mol_a.bas_ctr_coeff(i), mol_b.bas_ctr_coeff(i), rtol=0, atol=1e-12)
+        for i in range(mol_a.nbas)
+    )
+
+
 def _lowdin_occupied(ovlp, occupied):
     # Unlike Cholesky, the symmetric root follows simultaneous AO permutations.
     root = _symmetric_root(ovlp)
@@ -181,13 +231,13 @@ def _ranks(occupied):
 def occupied_subspace_lowdin_min_sigma(
     mol_prev: gto.Mole, mo_prev, occ_prev, mol_curr: gto.Mole, mo_curr, occ_curr,
 ) -> float:
-    """Compare atom-following Löwdin spaces assuming corresponding AO labels and order."""
+    """Compare atom-following Löwdin spaces with matching atom order and AO basis."""
+    if not _same_ao_layout(mol_prev, mol_curr):
+        raise ValueError("Löwdin overlap requires matching atom order and AO basis")
     previous = occupied_coefficients(mo_prev, occ_prev)
     current = occupied_coefficients(mo_curr, occ_curr)
     if _ranks(previous) != _ranks(current):
         raise ValueError("root tracking occupied channels are incompatible")
-    if mol_prev.nao_nr() != mol_curr.nao_nr():
-        raise ValueError("Löwdin overlap requires equal AO counts")
     return _lowdin_min_sigma(
         _lowdin_occupied(_overlap(mol_prev), previous),
         _lowdin_occupied(_overlap(mol_curr), current),
@@ -198,8 +248,8 @@ def occupied_subspace_lowdin_min_sigma(
 class StateTracker:
     """Track state continuity using Cartesian or atom-following Löwdin overlaps.
 
-    Auto selects Löwdin above the displacement threshold (Å) for matching sizes.
-    Löwdin comparisons assume the same AO ordering and basis across geometries.
+    Auto selects Löwdin above the displacement threshold (Å) only when
+    atom order and AO basis match across geometries.
     """
 
     min_sigma_warn: float = 0.70
@@ -230,16 +280,16 @@ class StateTracker:
         if self.overlap_mode == "cartesian":
             return False
         previous = self._prev_mol
-        if previous.nao_nr() != mol.nao_nr():
-            if self.overlap_mode == "lowdin":
-                raise ValueError("Löwdin overlap requires equal AO counts")
-            return False
-        if self.overlap_mode == "lowdin":
-            return True
-        if previous.natm != mol.natm:
-            return False
-        delta = mol.atom_coords(unit="Angstrom") - previous.atom_coords(unit="Angstrom")
-        return float(np.linalg.norm(delta, axis=1).max()) > self.auto_lowdin_disp_A
+        if self.overlap_mode == "auto":
+            if previous.natm != mol.natm:
+                return False
+            delta = mol.atom_coords(unit="Angstrom") - previous.atom_coords(unit="Angstrom")
+            if np.linalg.norm(delta, axis=1).max() <= self.auto_lowdin_disp_A:
+                return False
+        matches = _same_ao_layout(previous, mol)
+        if not matches and self.overlap_mode == "lowdin":
+            raise ValueError("Löwdin overlap requires matching atom order and AO basis")
+        return matches
 
     def record(self, reference, *, lam_min: Optional[float] = None, require_continuity: bool = False) -> dict:
         """Record a reference, optionally rejecting overlap or spin jumps before advancing history."""

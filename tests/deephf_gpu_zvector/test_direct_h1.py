@@ -1,4 +1,4 @@
-"""CPU checks of fixed-density nuclear contractions and GPU solver routing."""
+"""Fixed-density nuclear contractions and GPU solver routing."""
 
 from contextlib import contextmanager
 import sys
@@ -7,11 +7,18 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
+from pyscf import df, gto
 from pyscf.lib import tag_array
+from pyscf.lib.exceptions import BasisNotFoundError
 
 from deepks.deephf import gpu_df_ks
 from deepks.deephf.capabilities import DeePHFCapabilityError
-from deepks.deephf.gpu_method import GPUDeePHF, _validate_response_options
+from deepks.deephf.gpu_method import GPUDeePHF, GPURKSDeePHF, _validate_response_options
+from deepks.model import SpinCorrNet
+
+
+_DF = type("DF", (), {"__module__": "gpu4pyscf.df.df"})
 
 
 @pytest.mark.parametrize("value", [None, 0, 1, 1.0, "auto", "false", np.bool_(True)])
@@ -36,15 +43,14 @@ def test_direct_h1_option_precedence():
     assert method._gradient_solver_options("zvector", {"direct_h1": False}) == method.response_options
 
 
-@pytest.mark.parametrize("fitting", [None, True, Mock()])
-def test_direct_h1_unsupported_driver(monkeypatch, fitting):
+@pytest.fixture
+def h1_solver(monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", np)
-    reference = SimpleNamespace(mol=SimpleNamespace(natm=1), mo_coeff=np.eye(2),
+    reference = SimpleNamespace(mol=SimpleNamespace(natm=1), with_df=_DF(), mo_coeff=np.eye(2),
                                 mo_occ=np.array([2, 0]), mo_energy=np.arange(2.))
     h1 = np.ones((1, 3, 2, 1))
-    hessian = SimpleNamespace(base=SimpleNamespace(with_df=fitting),
-                              gen_vind=Mock(return_value=np.zeros_like), make_h1=Mock(return_value=h1))
-    reference.with_df = fitting
+    hessian = SimpleNamespace(base=reference, gen_vind=Mock(return_value=np.zeros_like),
+                              make_h1=Mock(return_value=h1))
 
     def solve(options):
         return gpu_df_ks.solve_gpu_zvector_response(
@@ -52,11 +58,37 @@ def test_direct_h1_unsupported_driver(monkeypatch, fitting):
             prepare_hessian=lambda: hessian, overlap_derivative=lambda *_: np.zeros_like(h1),
         )[0]
 
+    return reference, hessian, solve
+
+
+@pytest.mark.parametrize("fitting", [None, True, Mock()])
+def test_direct_h1_unsupported_driver(h1_solver, fitting):
+    reference, hessian, solve = h1_solver
+    reference.with_df = fitting
     with pytest.raises(DeePHFCapabilityError, match="direct_h1=True.*DF"):
         solve({"direct_h1": True})
     hessian.gen_vind.assert_not_called()
     np.testing.assert_allclose(solve({}), -4., atol=1e-14, rtol=0)
     hessian.make_h1.assert_called_once_with(reference.mo_coeff, reference.mo_occ)
+
+
+@pytest.mark.parametrize("options", [{}, {"direct_h1": False}], ids=["auto", "explicit"])
+def test_nlc_uses_explicit_h1(h1_solver, options):
+    reference, hessian, solve = h1_solver
+    reference.do_nlc = lambda: True
+    np.testing.assert_allclose(solve(options), -4., atol=1e-14, rtol=0)
+    hessian.make_h1.assert_called_once_with(reference.mo_coeff, reference.mo_occ)
+
+
+def test_nlc_rejects_forced_direct_h1(h1_solver):
+    reference, hessian, solve = h1_solver
+    reference.do_nlc = lambda: True
+    with pytest.raises(DeePHFCapabilityError, match="direct_h1=True.*NLC/VV10"):
+        solve({"direct_h1": True})
+    hessian.gen_vind.assert_not_called()
+    hessian.make_h1.assert_not_called()
+    with pytest.raises(DeePHFCapabilityError, match="direct_h1=True.*NLC/VV10"):
+        gpu_df_ks._xc_energy_gradient(SimpleNamespace(base=reference), np.eye(2), restricted=True)
 
 
 @pytest.mark.parametrize("restricted", [True, False])
@@ -70,6 +102,15 @@ def test_zero_density_skips_gradient_kernels(monkeypatch, restricted):
     )
     np.testing.assert_array_equal(result, np.zeros((3, 3)))
     reference.nuc_grad_method.assert_not_called()
+
+
+@pytest.mark.parametrize("spectrum, width", [([-1e-16, 0., 2.], 2), ([0., 0., 0.], 1)])
+def test_compact_jk_factors_keep_every_nonzero_eigenvalue(monkeypatch, spectrum, width):
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    density = np.diag(spectrum)
+    left, right = gpu_df_ks._compact_jk_factors(density)
+    assert left.shape == right.shape == (3, width)
+    np.testing.assert_allclose(left @ right.T, density, rtol=1e-15, atol=0)
 
 
 class _Molecule:
@@ -111,8 +152,9 @@ def _install_kernels(monkeypatch, restricted, hcore, jk, xc, builds):
 
 
 @pytest.mark.parametrize("restricted", [True, False], ids=["restricted", "unrestricted"])
-@pytest.mark.parametrize("kind", ["hf", "ks", "ks_nlc", "fixed_grid"])
-def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, kind):
+@pytest.mark.parametrize("high_occ", [False, True], ids=["normal", "high_occ"])
+@pytest.mark.parametrize("kind", ["hf", "ks", "fixed_grid"])
+def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, high_occ, kind):
     """Compare analytic AO derivatives projected to MO space with polarized gradients.
 
     Each coordinate has a different symmetric probe. Coulomb couples both
@@ -124,10 +166,12 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
     spins = 1 if restricted else 2
     mol = _Molecule()
     mol.spin = 0 if restricted else 1
-    fitting = type("DF", (), {"__module__": "gpu4pyscf.df.df"})()
+    fitting = _DF()
     fitting.mol, fitting.auxmol, fitting.reset = mol, _Molecule(), Mock()
     coeffs = np.linalg.qr(rng.normal(size=(spins, 5, 4)))[0]
     occs = np.array([[1, 0, 1, 0], [0, 1, 0, 0]])[:spins] * weight
+    if high_occ:
+        occs[:, 3] = weight  # 2 * max_occ = 6 exceeds the restricted buffer width of 5.
     energies = np.where(occs, -1., 1.) + np.arange(4) * 0.1
     potentials = rng.normal(size=(spins, 5, 5))
     potentials += potentials.swapaxes(-1, -2)
@@ -139,12 +183,11 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
                                 mo_occ=pack(occs), mo_energy=pack(energies))
     reference.nuc_grad_method = lambda: SimpleNamespace(base=reference, mol=mol)
     grid_response = kind != "fixed_grid"
-    has_nlc = kind == "ks_nlc"
     hessian = SimpleNamespace(base=reference, gen_vind=lambda *_: np.zeros_like,
                               grids=SimpleNamespace(coords=object()), grid_response=grid_response)
     if kind != "hf":
         reference.xc, reference.grids = "rsh", object()
-        reference.do_nlc = lambda: has_nlc
+        reference.do_nlc = lambda: False
         reference._numint = SimpleNamespace(
             rsh_and_hybrid_coeff=lambda xc, spin: (0.3, 1., 0.2),
             libxc=SimpleNamespace(is_hybrid_xc=lambda xc: True),
@@ -165,8 +208,13 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
 
     def jk(opt, density, *, j_factor, k_factor, hermi, auxbasis_response):
         assert hermi == 1 and auxbasis_response and opt is builds[-1]
+        if restricted:
+            assert density.factor_l.shape[1] <= density.shape[0]
+            assert density.factor_r.shape[1] <= density.shape[0]
+        if not restricted or not high_occ:
+            assert density.factor_l.shape[-1] == 2 * np.count_nonzero(occs[0])
         np.testing.assert_allclose(density.factor_l @ density.factor_r.swapaxes(-1, -2),
-                                   density, rtol=0, atol=2e-15)
+                                   density, rtol=0, atol=1e-14 if restricted and high_occ else 2e-15)
         np.testing.assert_allclose(np.linalg.norm(density - pack(dm0)), np.linalg.norm(dm0),
                                    rtol=1e-14, atol=0)
         evaluations.append(opt.omega)
@@ -182,14 +230,7 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
         values = project(local, density)
         return np.sin(values.sum(0)), (values**3).sum(0) / 6
 
-    def nlc(gradient, molecule, density):
-        assert gradient.grid_response and gradient.grids is hessian.grids
-        values = project(local, density).sum(0)
-        return np.cos(values) / 2, values**2
-
     xc = SimpleNamespace(**{"get_exc_full_response" if grid_response else "get_exc": exc})
-    if has_nlc:
-        xc._get_denlc = nlc
     _install_kernels(monkeypatch, restricted, hcore, jk, xc, builds)
 
     values = project(short, dm0)
@@ -201,8 +242,6 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
         slope = values**2
         if grid_response:
             slope += np.cos(values.sum(0))
-        if has_nlc:
-            slope += 2 * values.sum(0) - np.sin(values.sum(0))
         fock += slope[..., None, None] * local
     h1 = tuple(np.einsum("mp,bxmn,ni->bxpi", coeff, derivative, coeff[:, occ > 0])
                for coeff, occ, derivative in zip(coeffs, occs, fock))
@@ -232,3 +271,50 @@ def test_direct_h1_matches_explicit_fock_derivatives(monkeypatch, restricted, ki
         assert evaluations == ([0, 0] if kind == "hf" else [0, 0, 0.3, 0.3])
     hessian.make_h1.assert_not_called()
     fitting.reset.assert_not_called()
+
+
+def _gpu_rks_method(reference):
+    torch.manual_seed(23)
+    return GPURKSDeePHF(reference, SpinCorrNet([[0, [0.6, 1.0]]], (5,)).double())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_lih_vv10_uses_explicit_h1():
+    pytest.importorskip("gpu4pyscf")
+    mol = gto.M(atom="Li 0 0 0; H 0 0 1.4986", unit="Angstrom", basis="aug-cc-pVDZ", verbose=0)
+    auxbasis = "aug-cc-pvdz-jkfit"
+    try:
+        gto.basis.load(auxbasis, "Li")
+    except BasisNotFoundError:
+        # PySCF 2.14 lacks the Li entry. Keep the H fit and generate the Li functions.
+        auxbasis = df.make_auxbasis(mol)
+    reference = gpu_df_ks.build_gpu_df_ks_reference(
+        mol, xc="wb97x-v", disp=None, auxbasis=auxbasis, atom_grid=(50, 194),
+    )
+    assert reference.do_nlc()
+    method = _gpu_rks_method(reference)
+    default = method.gradient(backend="zvector")
+    explicit = method.gradient(backend="zvector", direct_h1=False)
+    assert default.shape == (2, 3) and np.isfinite(default).all()
+    assert np.max(np.abs(default - explicit)) < 1e-10
+    # The coordinate-wise response also uses make_h1, with an independent CPHF solve.
+    assert np.max(np.abs(default - method.gradient(backend="direct"))) < 1e-7
+    with pytest.raises(DeePHFCapabilityError, match="direct_h1=True.*NLC/VV10"):
+        method.gradient(backend="zvector", direct_h1=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_f2_high_occupation_direct_h1():
+    pytest.importorskip("gpu4pyscf")
+    mol = gto.M(atom="F 0 0 0; F 0 0 1.42", unit="Angstrom", basis="sto-3g", verbose=0)
+    reference = gpu_df_ks.build_gpu_df_ks_reference(
+        mol, xc="wb97x", disp=None, auxbasis="sto-3g",
+    )
+    method = _gpu_rks_method(reference)
+    direct = method.gradient(backend="zvector", direct_h1=True)
+    assert method.operation_counts["gpu_zvector_matvecs"] > 0
+    explicit = method.gradient(backend="zvector", direct_h1=False)
+    assert direct.shape == (2, 3) and np.isfinite(direct).all()
+    assert np.max(np.abs(direct - explicit)) < 1e-6
