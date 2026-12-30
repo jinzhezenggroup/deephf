@@ -115,3 +115,156 @@ def test_cli_records_resolved_automatic_fitting_basis(tmp_path, monkeypatch):
     assert payload["scf_device"] == "cpu"
     assert payload["density_fit"] is True
     assert payload["auxbasis"] == expected
+
+
+@pytest.mark.parametrize("family,charge,spin", [("rhf", 0, 0), ("uhf", 1, -1)])
+def test_df_fock_derivative_cderi_reuse_matches_aux_e2_fallback(
+    monkeypatch, family, charge, spin
+):
+    from deepks.deephf.df_spin.integrals import DFFockDerivative
+
+    mol = gto.M(
+        atom="O 0 0 0; H .94 0 0; H -.23 .85 .13",
+        charge=charge,
+        spin=spin,
+        basis="def2-svp",
+        verbose=0,
+    )
+    ref = (scf.RHF(mol) if family == "rhf" else scf.UHF(mol)).density_fit()
+    ref.conv_tol = 1e-12
+    ref.kernel()
+    rng = np.random.default_rng(17)
+    nspin = 1 if family == "rhf" else 2
+    probe = rng.normal(scale=0.05, size=(nspin, mol.nao, mol.nao))
+    probe = 0.5 * (probe + np.swapaxes(probe, -1, -2))
+
+    fast = DFFockDerivative(ref)
+    assert fast._cderi is not None
+    fast_out = fast.contract(probe)
+
+    # Non-Cholesky (orthogonally rotated, e.g. eigendecomposed) _cderi preserves
+    # all ERIs but must be rejected cleanly by the lower-Cholesky check.
+    orig_blocks = [np.asarray(blk).copy() for blk in ref.with_df.loop()]
+    neg_blocks = [-blk for blk in orig_blocks]
+    monkeypatch.setattr(ref.with_df, "loop", lambda *a, **kw: iter(neg_blocks))
+    rot_deriv = DFFockDerivative(ref)
+    assert rot_deriv._cderi is None
+    np.testing.assert_allclose(rot_deriv.contract(probe), fast_out, atol=1e-12, rtol=0)
+
+    # Unpacked s1 _cderi layout must also work cleanly without misinterpreting tril.
+    from pyscf import lib as pyscf_lib
+
+    s1_blocks = [pyscf_lib.unpack_tril(blk).reshape(len(blk), -1) for blk in orig_blocks]
+    monkeypatch.setattr(ref.with_df, "loop", lambda *a, **kw: iter(s1_blocks))
+    s1_deriv = DFFockDerivative(ref)
+    assert s1_deriv._cderi is not None
+    np.testing.assert_allclose(s1_deriv.contract(probe), fast_out, atol=1e-12, rtol=0)
+
+    monkeypatch.setattr(
+        DFFockDerivative, "_load_full_rank_cderi", staticmethod(lambda *a: None)
+    )
+    fallback = DFFockDerivative(ref)
+    assert fallback._cderi is None
+    fallback_out = fallback.contract(probe)
+
+    np.testing.assert_allclose(fast_out, fallback_out, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("family,charge,spin", [("rhf", 0, 0), ("uhf", 1, -1)])
+def test_fock_response_native_derivatives_and_device_eval_dispatch(
+    family, charge, spin
+):
+    import torch
+    from deepks.deephf.backends.generativeqc_response import _FockResponse
+    from deepks.deephf.df_spin.integrals import DFFockDerivative
+    from deepks.deephf.df_spin.method import _hf_gradient
+    from deepks.deephf.df_spin.orbitals import DFOrbitalResponse
+
+    mol = gto.M(
+        atom="O 0 0 0; H .94 0 0; H -.23 .85 .13",
+        charge=charge,
+        spin=spin,
+        basis="sto-3g",
+        verbose=0,
+    )
+    ref = (scf.RHF(mol) if family == "rhf" else scf.UHF(mol)).density_fit(auxbasis="def2-svp")
+    ref.conv_tol = 1e-12
+    ref.kernel()
+
+    grad_drv = ref.nuc_grad_method()
+    grad_drv.auxbasis_response = True
+    aoslices = mol.aoslice_by_atom()
+    device_calls = []
+    host_calls = []
+
+    class _MockPlan:
+        spec = SimpleNamespace(derivative_order=1)
+
+        def __init__(self, *, allow_device=True):
+            self.allow_device = allow_device
+
+        def evaluate(self, density, *, derivative=False):
+            dm_in = np.asarray(density, dtype=np.float64)
+            if derivative:
+                vhf = grad_drv.get_veff(mol, dm_in)
+                g2 = np.array(vhf.aux, dtype=np.float64, copy=True)
+                for atom_idx, (_, _, p0, p1) in enumerate(aoslices):
+                    if family == "rhf":
+                        g2[atom_idx] += np.einsum("xij,ij->x", vhf[:, p0:p1], dm_in[p0:p1]) * 2.0
+                    else:
+                        g2[atom_idx] += np.einsum("sxij,sij->x", vhf[:, :, p0:p1], dm_in[:, p0:p1]) * 2.0
+                return SimpleNamespace(gradient=g2.ravel())
+            host_calls.append(dm_in.shape)
+            j, k = ref.with_df.get_jk(dm_in, hermi=1)
+            j_tot = np.asarray(j) if family == "rhf" else np.asarray(j).sum(axis=0)
+            return SimpleNamespace(coulomb=j_tot, exchange=np.asarray(k))
+
+        def evaluate_device(self, density):
+            device_calls.append(tuple(density.shape))
+            if not self.allow_device:
+                raise NotImplementedError("device eval unavailable")
+            dm_np = density.detach().cpu().numpy()
+            j, k = ref.with_df.get_jk(dm_np, hermi=1)
+            j_tot = np.asarray(j) if family == "rhf" else np.asarray(j).sum(axis=0)
+            return torch.as_tensor(j_tot), torch.as_tensor(np.asarray(k))
+
+    # Build on CPU tensors, then pretend device.type == "cuda" to exercise the
+    # zero-copy evaluate_device and native derivative dispatch paths on CPU CI.
+    resp = _FockResponse(ref, torch.device("cpu"), _MockPlan(allow_device=True))
+    _ = resp.overlap_motion()
+    resp.device = SimpleNamespace(type="cuda")
+    resp._use_device_eval = True
+    assert resp.supports_native_derivatives is True
+
+    flat = torch.ones(sum(resp.sizes), dtype=torch.float64) * 0.01
+    ref_action = DFOrbitalResponse(ref, "cpu").action(flat)
+    np.testing.assert_allclose(resp.action(flat).numpy(), ref_action.numpy(), atol=1e-11, rtol=0)
+    assert len(device_calls) == 1 and len(host_calls) == 0
+
+    # Verify NotImplementedError from evaluate_device latches cleanly to host fallback.
+    fallback_resp = _FockResponse(ref, torch.device("cpu"), _MockPlan(allow_device=False))
+    fallback_resp._use_device_eval = True
+    np.testing.assert_allclose(
+        fallback_resp.action(flat).numpy(), ref_action.numpy(), atol=1e-11, rtol=0
+    )
+    np.testing.assert_allclose(
+        fallback_resp.action(flat).numpy(), ref_action.numpy(), atol=1e-11, rtol=0
+    )
+    assert len(device_calls) == 2  # Only tried once, then latched off!
+    assert len(host_calls) == 2
+
+    np.testing.assert_allclose(resp.hf_gradient(), _hf_gradient(ref), atol=1e-11, rtol=0)
+
+    rng = np.random.default_rng(23)
+    nspin = 1 if family == "rhf" else 2
+    probe = rng.normal(scale=0.02, size=(nspin, mol.nao, mol.nao))
+    probe = 0.5 * (probe + np.swapaxes(probe, -1, -2))
+    np.testing.assert_allclose(
+        resp.fock_derivative(probe),
+        DFFockDerivative(ref).contract(probe),
+        atol=1e-11,
+        rtol=0,
+    )
+    np.testing.assert_array_equal(
+        resp.fock_derivative(np.zeros_like(probe)), np.zeros((mol.natm, 3))
+    )

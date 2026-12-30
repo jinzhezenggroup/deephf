@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import numpy as np
 import torch
 from pyscf import df, lib
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_factor, cho_solve, solve_triangular
 
 
 def auxiliary_molecule(reference):
@@ -32,39 +32,106 @@ class DFFockDerivative:
         self.metric_ip1 = aux.intor("int2c2e_ip1", comp=3)
         hcore_gradient = reference.nuc_grad_method().hcore_generator(mol)
         self.hcore1 = np.stack([hcore_gradient(a) for a in range(mol.natm)])
-        metric = self._metric_solver(aux.intor("int2c2e", hermi=1))
-        self.b = df.incore.aux_e2(mol, aux).reshape(-1, aux.nao)
+        metric_mat = aux.intor("int2c2e", hermi=1)
+        metric_factor = cho_factor(metric_mat, lower=True, check_finite=False)
         density = np.asarray(reference.make_rdm1()).reshape(-1, mol.nao, mol.nao)
         self.total = density.sum(0)
-        self.total_coeff = metric(self.b.T @ self.total.ravel())
-        self.metric = metric
         nspin = len(density)
         orbital = np.asarray(reference.mo_coeff).reshape(nspin, mol.nao, -1)
         occ = np.asarray(reference.mo_occ).reshape(nspin, -1)
         self.occupied = [c[:, o > 0] * np.sqrt(o[o > 0]) for c, o in zip(orbital, occ)]
-        # Move the auxiliary index first for a compact occupied projection.
-        three_center = self.b.T.reshape(aux.nao, mol.nao, mol.nao)
-        self.fitted = [
-            metric((three_center @ c).reshape(aux.nao, -1)).reshape(aux.nao, mol.nao, -1)
-            for c in self.occupied
-        ]
+
+        # Reuse precomputed lower-Cholesky _cderi = L_V^{-1} (P|mu nu) when
+        # available and verified, so V^{-1} (P|mu nu) = L_V^{-T} _cderi without
+        # recomputing all 3-center integrals.
+        cderi = self._load_full_rank_cderi(reference, mol, aux, metric_factor[0])
+        if cderi is not None:
+            self._cderi = cderi
+            self._l_metric = metric_factor[0]
+            self.b = None
+            self.metric = None
+            self.total_coeff = self._fit_density(self.total)
+            self.fitted = [
+                solve_triangular(
+                    self._l_metric,
+                    (cderi @ c).reshape(aux.nao, -1),
+                    trans="T",
+                    lower=True,
+                    check_finite=False,
+                ).reshape(aux.nao, mol.nao, -1)
+                for c in self.occupied
+            ]
+        else:
+            self._cderi = None
+            self._l_metric = None
+            metric = lambda rhs: cho_solve(metric_factor, rhs, check_finite=False)
+            self.b = df.incore.aux_e2(mol, aux).reshape(-1, aux.nao)
+            self.metric = metric
+            self.total_coeff = metric(self.b.T @ self.total.ravel())
+            three_center = self.b.T.reshape(aux.nao, mol.nao, mol.nao)
+            self.fitted = [
+                metric((three_center @ c).reshape(aux.nao, -1)).reshape(aux.nao, mol.nao, -1)
+                for c in self.occupied
+            ]
         self.exchange = 1.0 if nspin == 2 else 0.5
+
+    @staticmethod
+    def _load_full_rank_cderi(reference, mol, aux, l_metric):
+        """Return unpacked (naux, nao, nao) lower-Cholesky DF factors when verified."""
+        backend = getattr(reference, "with_df", None)
+        if backend is None or getattr(backend, "_cderi", None) is None:
+            return None
+        nao, naux = mol.nao, aux.nao
+        tril_len = nao * (nao + 1) // 2
+        unpacked = []
+        for block in backend.loop():
+            arr = np.asarray(block)
+            if arr.ndim != 2:
+                return None
+            if arr.shape[1] == tril_len:
+                unpacked.append(lib.unpack_tril(arr))
+            elif arr.shape[1] == nao * nao:
+                unpacked.append(arr.reshape(-1, nao, nao))
+            else:
+                return None
+        if not unpacked:
+            return None
+        cderi = np.concatenate(unpacked, axis=0)
+        if cderi.shape != (naux, nao, nao):
+            return None
+        # Verify _cderi actually uses lower-Cholesky L_V (not eigendecomposition
+        # or an orthogonal rotation) by checking one orbital shell against int3c2e.
+        p0, p1 = (int(v) for v in mol.ao_loc_nr()[:2])
+        ref_slice = df.incore.aux_e2(
+            mol, aux, intor="int3c2e", shls_slice=(0, 1, 0, mol.nbas, 0, aux.nbas)
+        ).transpose(2, 0, 1)
+        recon = np.einsum(
+            "pq,qij->pij",
+            np.tril(l_metric),
+            cderi[:, p0:p1, :],
+            optimize=True,
+        )
+        if not np.allclose(recon, ref_slice, rtol=1e-9, atol=1e-9):
+            return None
+        return cderi
+
+    def _fit_density(self, density_mat):
+        if self._cderi is not None:
+            proj = self._cderi.reshape(self._cderi.shape[0], -1) @ density_mat.ravel()
+            return solve_triangular(
+                self._l_metric, proj, trans="T", lower=True, check_finite=False
+            )
+        return self.metric(self.b.T @ density_mat.ravel())
 
     @staticmethod
     def _ao_atom_indices(mol):
         slices = mol.aoslice_by_atom()
         return np.repeat(np.arange(mol.natm), slices[:, 3] - slices[:, 2])
 
-    @staticmethod
-    def _metric_solver(metric):
-        """Factor the Coulomb metric used in the full-rank DF energy."""
-        factor = cho_factor(metric, lower=True, check_finite=False)
-        return lambda rhs: cho_solve(factor, rhs, check_finite=False)
-
     def contract(self, probe):
         """Return the derivative of Tr[probe F] at fixed AO probe and density."""
         total_probe = probe.sum(0)
-        coeff_probe = self.metric(self.b.T @ total_probe.ravel())
+        coeff_probe = self._fit_density(total_probe)
         d_three = self.total[..., None] * coeff_probe + total_probe[..., None] * self.total_coeff
         d_metric = -np.outer(coeff_probe, self.total_coeff)
         for density, c, fit in zip(probe, self.occupied, self.fitted):
@@ -75,8 +142,17 @@ class DFFockDerivative:
         d_metric = 0.5 * (d_metric + d_metric.T)
         # Three-centre integrals are translationally invariant. The auxiliary
         # motion is minus the sum of the two AO motions (equal by AO symmetry).
-        ao_mov = np.einsum("xijp,ijp->xi", self.ip1, d_three)
-        aux_mov = np.einsum("xijp,ijp->xp", self.ip1, d_three)
+        # Contract via multi-threaded PyTorch reusing one scratch buffer to avoid
+        # single-threaded strided NumPy einsum and 2x transient memory overhead.
+        ip1_t = torch.from_numpy(self.ip1)
+        dt_t = torch.from_numpy(np.ascontiguousarray(d_three))
+        prod = torch.empty_like(dt_t)
+        ao_mov = np.empty((3, self.mol.nao), dtype=np.float64)
+        aux_mov = np.empty((3, d_three.shape[2]), dtype=np.float64)
+        for axis in range(3):
+            torch.mul(ip1_t[axis], dt_t, out=prod)
+            ao_mov[axis] = prod.sum(dim=(1, 2)).numpy()
+            aux_mov[axis] = prod.sum(dim=(0, 1)).numpy()
         aux_metric = np.einsum("xpq,pq->xp", self.metric_ip1, d_metric)
         motion = np.zeros((self.mol.natm, 3))
         np.add.at(motion, self.basis_atoms, -ao_mov.T)

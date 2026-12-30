@@ -193,7 +193,10 @@ class DFSpinDeePHF:
         response = (generativeqc_response(ref, self.device) if backend == "generativeqc-zvector"
                     else nullcontext(DFOrbitalResponse(ref, self.device)))
         with response as orbital:
-            hf = _hf_gradient(ref if native_gpu is None else native_gpu)
+            if native_gpu is None and getattr(orbital, "supports_native_derivatives", False):
+                hf = orbital.hf_gradient()
+            else:
+                hf = _hf_gradient(ref if native_gpu is None else native_gpu)
             gradient = hf + explicit + self._orbital_gradient(
                 potential, orbital, native_gpu=native_gpu if gpu_df else None
             )
@@ -228,10 +231,12 @@ class DFSpinDeePHF:
             metric_weights.append((weighted + weighted.T) * 0.5 - gauge)
         metric_term = torch.einsum("xij,ij->x", orbital.overlap_motion(), sum(metric_weights))
         probe = torch.stack(pairs).cpu().numpy()
-        if native_gpu is None:
-            fock_term = DFFockDerivative(ref).contract(probe)
-        else:
+        if native_gpu is not None:
             fock_term = gpu_fock_derivative(ref, native_gpu, probe)
+        elif getattr(orbital, "supports_native_derivatives", False):
+            fock_term = orbital.fock_derivative(probe)
+        else:
+            fock_term = DFFockDerivative(ref).contract(probe)
         return metric_term.reshape(-1, 3).cpu().numpy() - fock_term
 
     def forces(self, *, backend="zvector"):
