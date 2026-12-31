@@ -47,7 +47,7 @@ from .gpu_df_ks import (
     _recover_gpu_df_ks as _recover_gpu_df_ks,
     _solver_controls,
     _validate_direct_h1,
-    _use_uks_xc,
+    _validate_uks_options,
     _validate_response_occupations,
     build_gpu_df_ks_reference,
     solve_gpu_zvector_response,
@@ -79,7 +79,7 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
 )
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
     ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
-     "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ")
+     "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ", "cache_jk", "direct_jk")
 )
 
 
@@ -872,14 +872,13 @@ class GPUDeePHF:
         adjoint_options = getattr(self, "adjoint_options", {})
         for source, controls in (("response", options), ("adjoint", adjoint_options)):
             _validate_direct_h1(controls)
-            _use_uks_xc(controls)
+            _validate_uks_options(controls)
             unknown = sorted(set(controls) - _ZVECTOR_RESPONSE_OPTIONS)
             if unknown:
                 raise ValueError(f"unsupported GPU zvector {source} options: {', '.join(unknown)}")
         # Keep supported response settings as defaults for existing GPU callers.
         effective = {**self.response_options, **adjoint_options, **(overrides or {})}
-        if _use_uks_xc(effective) and self.reference_family != "uks":
-            raise ValueError("direct_xc and cache_occ require a GPU DF-UKS reference")
+        _validate_uks_options(effective, family=self.reference_family)
         for name in ("cphf_grid", "response_grid"):
             _validate_response_grid_option(effective.get(name), name, family=self.reference_family)
         return effective

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial, wraps
 import hashlib
@@ -18,6 +18,7 @@ from deepks.gpu import DEFAULT_CUDA_DEVICE, as_numpy, require_cuda_device
 
 from .capabilities import DeePHFCapabilityError
 from .contracts import integer_control, real_control, update_digest
+from .gpu_uks_jk import _df_jk_zvector_contraction, _direct_jk_contraction, uks_jk_response
 
 
 def _qualified_name(cls) -> str:
@@ -596,10 +597,20 @@ def _validate_direct_h1(options):
 
 def _use_uks_xc(options):
     """Only explicit requests replace the backend's native XC response."""
-    for name in ("direct_xc", "cache_occ"):
+    return options.get("direct_xc", False) or options.get("cache_occ", False)
+
+
+def _validate_uks_options(options, *, family=None):
+    names = ("direct_xc", "cache_occ", "cache_jk", "direct_jk")
+    for name in names:
         if name in options and not isinstance(options[name], bool):
             raise ValueError(f"GPU zvector {name} must be a bool")
-    return options.get("direct_xc", False) or options.get("cache_occ", False)
+    if family is not None and any(options.get(name) for name in names):
+        if family != "uks":
+            enabled = ", ".join(name for name in names if options.get(name))
+            raise ValueError(f"{enabled} require GPU DF-UKS")
+        if options.get("direct_jk") and options.get("direct_h1") is False:
+            raise ValueError("direct_jk requires direct_h1")
 
 
 _DIRECT_H1_NLC_ERROR = "direct_h1=True is unsupported for nonlocal correlation (NLC/VV10) functionals"
@@ -627,41 +638,6 @@ def _use_direct_h1(reference, hessian, options):
     if requested and not supported:
         raise DeePHFCapabilityError("direct_h1=True requires a GPU4PySCF DF reference")
     return supported
-
-
-def _df_jk_zvector_contraction(reference, dm_plus, dm_minus, scale, *, restricted):
-    """Polarize the quadratic DF energy gradient, sharing each range's integrals.
-
-    Both spin kernels already differentiate the energy including its 1/2.
-    Bypass the public wrapper, which resets the SCF fitting object on each call.
-    """
-    from gpu4pyscf.df.grad import rhf, uhf
-    from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
-    from gpu4pyscf.gto.mole import SortedMole
-
-    fitting = reference.with_df
-    mol, auxmol = fitting.mol, fitting.auxmol
-    if auxmol is None:
-        from pyscf.df.addons import make_auxmol
-
-        auxmol = make_auxmol(mol, fitting.auxbasis)
-    kernel = rhf._jk_energy_per_atom if restricted else uhf._jk_energy_per_atom
-
-    def polarize(omega, j_factor, k_factor):
-        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
-            sorted_mol = SortedMole.from_mol(mol, decontract=True)
-            opt = Int3c2eOpt(sorted_mol, auxmol).build()
-        kwargs = dict(j_factor=j_factor, k_factor=k_factor, hermi=1, auxbasis_response=True)
-        return (kernel(opt, dm_plus, **kwargs) - kernel(opt, dm_minus, **kwargs)) / (2 * scale)
-
-    if not hasattr(reference, "xc"):
-        return polarize(0, 1, 1)
-    ni = reference._numint
-    omega, alpha, hybrid = ni.rsh_and_hybrid_coeff(reference.xc, spin=mol.spin)
-    result = polarize(0, 1, hybrid)
-    if omega != 0 and ni.libxc.is_hybrid_xc(reference.xc):
-        result += polarize(omega, 0, alpha - hybrid)
-    return result
 
 
 def _xc_energy_gradient(gradient, dm, *, restricted):
@@ -697,7 +673,7 @@ def _compact_jk_factors(dm):
 
 
 def _direct_h1_zvector_contraction(
-    reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, *, restricted,
+    reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, *, restricted, direct_jk=False,
 ):
     """Contract Z with the fixed-density Fock derivative without forming H1.
 
@@ -747,9 +723,12 @@ def _direct_h1_zvector_contraction(
             factor_r=cupy.concatenate((mixed, occupied), axis=-1),
         )
 
-    result += _df_jk_zvector_contraction(
-        reference, jk_density(scale), jk_density(-scale), scale, restricted=restricted
-    )
+    if direct_jk:
+        result += _direct_jk_contraction(reference, occupied, virtual_z, dm0, one_sided)
+    else:
+        result += _df_jk_zvector_contraction(
+            reference, jk_density(scale), jk_density(-scale), scale, restricted=restricted
+        )
     result = cupy.asarray(result)
     if hasattr(reference, "xc"):
         gradient.grids = hessian.grids if hessian.grids is not None else reference.grids
@@ -796,6 +775,7 @@ def solve_gpu_zvector_response(
     native response, with one AO potential for RHF/RKS or two for UHF/UKS.
     """
     _validate_direct_h1(options)
+    _validate_uks_options(options)
     if "cphf_tolerance" not in options:
         default_rtol = min(float(getattr(reference, "conv_tol_cpscf", 1.0e-10)), 1.0e-10)
         options = {**options, "cphf_tolerance": default_rtol}
@@ -816,6 +796,10 @@ def solve_gpu_zvector_response(
     mo_energy = reference.mo_energy
     hessian = prepare_hessian()
     direct_h1 = _use_direct_h1(reference, hessian, options)
+    if options.get("direct_jk") and (restricted or not direct_h1 or not hasattr(reference, "xc")):
+        raise DeePHFCapabilityError("direct_jk requires a GPU DF-UKS direct_h1 calculation")
+    if options.get("direct_jk") and coefficient.dtype != cupy.float64:
+        raise DeePHFCapabilityError("direct_jk requires real float64 reference orbitals")
     vind = hessian.gen_vind(coefficient, occupation)
 
     weight = 2.0 if restricted else 1.0
@@ -902,7 +886,8 @@ def solve_gpu_zvector_response(
             guess["x0"] = _project_zvector(
                 *z_context.pop("seed"), coeffs, occ_idx, vir_idx, cupy
             )
-    with xc_context:
+    jk_context = uks_jk_response(hessian) if options.get("cache_jk") else nullcontext()
+    with xc_context, jk_context:
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
             rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo), **guess,
@@ -944,7 +929,8 @@ def solve_gpu_zvector_response(
         )
     if direct_h1:
         grad_resp = -_direct_h1_zvector_contraction(
-            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted
+            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted,
+            direct_jk=options.get("direct_jk", False),
         )
         shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
     else:

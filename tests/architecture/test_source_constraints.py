@@ -53,9 +53,9 @@ def test_deephf_package_has_a_bounded_aggregate_topology():
     assert len(spin_df) <= 5
     adapters = set((directory / "backends").glob("*.py"))
     assert len(adapters) <= 3
-    # Keep the existing budget for unrelated modules. Count the UKS grid
-    # contractions separately.
-    uks = {directory / "gpu_uks_xc.py"}
+    # Keep the existing budget for unrelated modules. The two backend-specific
+    # UKS modules own the grid contractions and density-fitting algebra.
+    uks = {directory / "gpu_uks_xc.py", directory / "gpu_uks_jk.py"}
     assert len(set(modules) - set(spin_df) - adapters - uks) <= MODULE_COUNT_LIMIT
     assert len(set(top_level) - uks) <= 37
     assert len(audits) <= 9
