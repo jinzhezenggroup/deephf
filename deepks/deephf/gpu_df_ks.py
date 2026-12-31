@@ -448,17 +448,26 @@ def _validate_response_occupations(occupation, *, restricted) -> None:
         )
 
 
-def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None):
-    """Solve a real system from zero with left-preconditioned GMRES.
+def _gpu_preconditioned_gmres(
+    matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None, x0=None, info=None,
+):
+    """Solve a real system with left-preconditioned GMRES and an optional trial solution.
 
     Return the solution, convergence flag, number of operator applications, and
     relative preconditioned residual (estimated by Givens rotations within a
-    cycle). Explicit residual evaluations at restarts also count toward max_iter.
+    cycle). The initial trial and explicit residuals at restarts count toward
+    max_iter. All stopping tests are relative to the original preconditioned RHS.
     """
     rhs = xp.asarray(rhs, dtype=xp.float64)
     solution = xp.zeros_like(rhs)
     residual = apply_precond(rhs)
     beta = rhs_norm = float(xp.linalg.norm(residual))
+    if info is not None:
+        info.update(z_start="zero", z_initial_relative_residual=0.0 if beta == 0 else 1.0)
+    if x0 is not None:
+        x0 = xp.asarray(x0, dtype=rhs.dtype)
+        if x0.shape != rhs.shape:
+            raise ValueError("GMRES x0 shape must match rhs")
     if beta == 0.0:
         return solution, True, 0, 0.0
     if not np.isfinite(beta):
@@ -468,14 +477,29 @@ def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter,
         restart = min(max(max_iter, 200), rhs.size)
     if restart <= 0 or max_iter <= 0:
         raise ValueError("GMRES restart and max_iter must be positive")
+    matvecs = 0
+    if x0 is not None and max_iter > 1:
+        trial_norm = np.inf
+        if bool(xp.isfinite(x0).all()):
+            trial = apply_precond(rhs - matvec(x0))
+            matvecs += 1
+            trial_norm = float(xp.linalg.norm(trial))
+        if trial_norm < rhs_norm:
+            solution, residual, beta = x0.copy(), trial, trial_norm
+        if info is not None:
+            info.update(
+                z_start="projected" if trial_norm < rhs_norm else "rejected",
+                z_initial_relative_residual=trial_norm / rhs_norm if np.isfinite(trial_norm) else None,
+            )
+        if beta / rhs_norm <= rtol:
+            return solution, True, matvecs, beta / rhs_norm
     width = min(restart, max_iter, rhs.size)
     basis = xp.empty((width, rhs.size), dtype=rhs.dtype)
     hessenberg = np.zeros((width + 1, width))
     cosines, sines = np.empty(width), np.empty(width)
     rotated_rhs = np.empty(width + 1)
 
-    matvecs = 0
-    rel_res = 1.0
+    rel_res = beta / rhs_norm
     while matvecs < max_iter and rel_res > rtol:
         steps = min(width, max_iter - matvecs)
         basis[0] = residual / beta
@@ -748,8 +772,23 @@ def _direct_h1_zvector_contraction(
     return result
 
 
+def _project_zvector(transitions, cross, coeffs, occ_idx, vir_idx, xp):
+    """Project old AO transition matrices onto the new spin-resolved VO spaces.
+
+    The cross overlap is ordered (new AO, old AO). Using the unsymmetrized
+    transition preserves the two distinct occupied and virtual indices,
+    independently of orbital signs and rotations within either subspace.
+    """
+    cross = xp.asarray(cross, dtype=xp.float64)
+    return xp.concatenate([
+        ((c[:, v].T @ cross) @ t @ (cross.T @ c[:, o])).ravel()
+        for t, c, o, v in zip(transitions, coeffs, occ_idx, vir_idx, strict=True)
+    ])
+
+
 def solve_gpu_zvector_response(
     reference, potentials_cp, options, *, restricted: bool, prepare_hessian, overlap_derivative,
+    z_context=None,
 ):
     """Return the scalar Z-vector relaxation gradient and GMRES matvec count.
 
@@ -856,10 +895,17 @@ def solve_gpu_zvector_response(
         xc_context = uks_xc_response(hessian, options)
     else:
         xc_context = _memoize_xc_kernel(getattr(hessian, "base", reference))
+    guess = {}
+    if z_context is not None:
+        guess["info"] = z_context
+        if "seed" in z_context:
+            guess["x0"] = _project_zvector(
+                *z_context.pop("seed"), coeffs, occ_idx, vir_idx, cupy
+            )
     with xc_context:
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
-            rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo),
+            rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo), **guess,
         )
         if not converged or not bool(cupy.isfinite(z_cp).all()):
             raise DeePHFCapabilityError(
@@ -888,6 +934,14 @@ def solve_gpu_zvector_response(
             )
 
     z_blocks = tuple(_vo_blocks(z_cp))
+    if z_context is not None:
+        z_context["z_relative_residual"] = (
+            float(residual_norm / target_norm) * rtol if float(target_norm) else 0.0
+        )
+        z_context["transitions"] = tuple(
+            c[:, v] @ z @ c[:, o].T
+            for c, o, v, z in zip(coeffs, occ_idx, vir_idx, z_blocks, strict=True)
+        )
     if direct_h1:
         grad_resp = -_direct_h1_zvector_contraction(
             reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted

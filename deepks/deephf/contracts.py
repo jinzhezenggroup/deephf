@@ -154,6 +154,15 @@ def occupied_subspace_overlaps(
     candidate_occupied,
 ) -> tuple[float, ...]:
     """Return the minimum singular overlap for each occupied spin channel."""
+    return _occupied_subspace_evidence(
+        previous_molecule, previous_occupied, candidate_molecule, candidate_occupied
+    )[0]
+
+
+def _occupied_subspace_evidence(
+    previous_molecule, previous_occupied, candidate_molecule, candidate_occupied,
+):
+    """Also return the validated old-by-new overlap for orbital transport."""
     from pyscf import gto
 
     previous_channels = tuple(np.asarray(value) for value in previous_occupied)
@@ -219,7 +228,7 @@ def occupied_subspace_overlaps(
                 f"occupied-subspace overlap is nonfinite for channel {channel_index}"
             )
         overlaps.append(float(np.clip(minimum, 0.0, 1.0)))
-    return tuple(overlaps)
+    return tuple(overlaps), cross_overlap
 
 
 def integer_control(value, name: str, *, prefix="response") -> int:

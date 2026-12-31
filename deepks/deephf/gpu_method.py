@@ -757,7 +757,7 @@ class GPUDeePHF:
         self._operation_counts["gpu_direct_response_solves"] = 1
         return result
 
-    def _zvector_response_gradient(self, potentials_cp, options):
+    def _zvector_response_gradient(self, potentials_cp, options, *, z_context=None):
         """Evaluate one merged orbital-relaxation gradient and record its cost."""
         restricted = self.reference_family in RESTRICTED_FAMILIES
         overlap_derivative = (
@@ -775,13 +775,14 @@ class GPUDeePHF:
                 make_h1_grid=make_h1_grid, cphf_grid=cphf_grid
             ),
             overlap_derivative=overlap_derivative,
+            **({"z_context": z_context} if z_context is not None else {}),
         )
         self._operation_counts["gpu_zvector_solves"] = 1
         self._operation_counts["gpu_zvector_matvecs"] = matvecs
         return grad_resp
 
     def _analytic_gradient(
-        self, atom_indices=None, response_options=None, *, backend="direct"
+        self, atom_indices=None, response_options=None, *, backend="direct", z_context=None,
     ) -> np.ndarray:
         effective_options = self._gradient_solver_options(backend, response_options)
         self._evaluate_model()
@@ -793,13 +794,14 @@ class GPUDeePHF:
         ):
             import cupy
 
+            z_args = {"z_context": z_context} if z_context is not None else {}
             native_driver = self._native_gradient_driver()
             native = cupy.asarray(native_driver.kernel(), dtype=cupy.float64)
             if self._is_spin_model:
                 explicit = cupy.asarray(self._spin_explicit, dtype=cupy.float64)
                 pot_cp = cupy.asarray(self._spin_potential, dtype=cupy.float64)
                 if backend == "zvector":
-                    response = self._zvector_response_gradient(pot_cp, effective_options)
+                    response = self._zvector_response_gradient(pot_cp, effective_options, **z_args)
                 else:
                     spin_resp = self._density_response(
                         effective_options, return_spin_components=True
@@ -818,7 +820,7 @@ class GPUDeePHF:
                 obj_cp = cupy_from_torch(objective)
                 if backend == "zvector":
                     pot_in = obj_cp if self.reference_family in RESTRICTED_FAMILIES else (obj_cp, obj_cp)
-                    response = self._zvector_response_gradient(pot_in, effective_options)
+                    response = self._zvector_response_gradient(pot_in, effective_options, **z_args)
                 else:
                     response_density = self._density_response(effective_options)
                     response = cupy.einsum(
@@ -958,11 +960,12 @@ class GPUDeePHFGradients:
         self.mol = method.mol
         self.de = None
 
-    def kernel(self, atmlst=None) -> np.ndarray:
+    def kernel(self, atmlst=None, *, _z_context=None) -> np.ndarray:
         self.de = self.base._analytic_gradient(
             atmlst,
             response_options=self.response_options,
             backend=self.backend,
+            **({"z_context": _z_context} if _z_context is not None else {}),
         )
         return self.de.copy()
 

@@ -232,6 +232,18 @@ forces = method.forces(backend="zvector")  # Hartree/Bohr, one shared adjoint so
 atoms.calc = DeePHFCalculator(method, backend="zvector")
 ```
 
+For consecutive geometries, opt into a projected adjoint initial guess with
+`method.nuc_grad_method(backend="zvector").as_scanner(warm_start_z=True)`
+or `DeePHFCalculator(method, backend="zvector", warm_start_z=True)`.
+Each successful scanner call advances the anchor, including successful trial
+geometries. The first solve starts from zero. Subsequent solves transport the
+spin-resolved occupied–virtual transition through the cross-geometry AO overlap.
+An initial guess that fails to reduce the preconditioned residual is discarded.
+Its operator call still counts toward the GMRES budget. The final residual
+uses the original right-hand side and tolerance. Scanner records report
+`z_start`, and for a solve, `z_initial_relative_residual` and `z_relative_residual`.
+This option defaults to false and does not change the SCF initial guess.
+
 Set `direct_h1=False, cphf_grid=None, cphf_tolerance=1e-10` (in `adjoint_options`
 or per call via `method.forces(backend="zvector", ...)`) for the explicit-`make_h1`,
 primary-grid reference path.
