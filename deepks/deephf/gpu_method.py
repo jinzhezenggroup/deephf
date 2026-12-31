@@ -79,7 +79,8 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
 )
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
     ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
-     "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ", "cache_jk", "direct_jk")
+     "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ", "cache_jk", "direct_jk",
+     "df_precond")
 )
 
 
@@ -903,7 +904,8 @@ class GPUDeePHF:
         or None for the primary SCF grid.
         Single-GPU DF-UKS GGA Z-vectors can opt into direct XC action on
         occupied orbitals (direct_xc) and solve-local grid projections
-        (cache_occ). Both default to False.
+        (cache_occ). df_precond enables a DF-based right preconditioner
+        while retaining the original gap-scaled residual. All default to False.
         """
         if backend not in ("direct", "zvector"):
             raise DeePHFCapabilityError(

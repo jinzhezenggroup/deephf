@@ -18,7 +18,9 @@ from deepks.gpu import DEFAULT_CUDA_DEVICE, as_numpy, require_cuda_device
 
 from .capabilities import DeePHFCapabilityError
 from .contracts import integer_control, real_control, update_digest
-from .gpu_uks_jk import _df_jk_zvector_contraction, _direct_jk_contraction, uks_jk_response
+from .gpu_uks_jk import (
+    _df_jk_zvector_contraction, _df_preconditioner, _direct_jk_contraction, uks_jk_response,
+)
 
 
 def _qualified_name(cls) -> str:
@@ -451,8 +453,13 @@ def _validate_response_occupations(occupation, *, restricted) -> None:
 
 def _gpu_preconditioned_gmres(
     matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None, x0=None, info=None,
+    right=None,
 ):
-    """Solve a real system with left-preconditioned GMRES and an optional trial solution.
+    """Solve a real system with left scaling and an optional fixed right preconditioner.
+
+    Arnoldi acts on L A R. The initial trial, accumulated solution and restart
+    checks stay in physical coordinates. R must be linear and fixed over a
+    solve, so a single application to each cycle's update suffices.
 
     Return the solution, convergence flag, number of operator applications, and
     relative preconditioned residual (estimated by Givens rotations within a
@@ -506,7 +513,8 @@ def _gpu_preconditioned_gmres(
         basis[0] = residual / beta
         rotated_rhs[0] = beta
         for j in range(steps):
-            w = apply_precond(matvec(basis[j]))
+            direction = basis[j] if right is None else right(basis[j])
+            w = apply_precond(matvec(direction))
             matvecs += 1
             # Two MGS passes (DGKS reorthogonalization). Accumulate both
             # projections on device before transferring the small column.
@@ -543,7 +551,8 @@ def _gpu_preconditioned_gmres(
 
         used = j + 1
         weights = np.linalg.solve(hessenberg[:used, :used], rotated_rhs[:used])
-        solution += xp.asarray(weights) @ basis[:used]
+        update = xp.asarray(weights) @ basis[:used]
+        solution += update if right is None else right(update)
         if rel_res <= rtol or matvecs == max_iter:
             break
         residual = apply_precond(rhs - matvec(solution))
@@ -601,7 +610,7 @@ def _use_uks_xc(options):
 
 
 def _validate_uks_options(options, *, family=None):
-    names = ("direct_xc", "cache_occ", "cache_jk", "direct_jk")
+    names = ("direct_xc", "cache_occ", "cache_jk", "direct_jk", "df_precond")
     for name in names:
         if name in options and not isinstance(options[name], bool):
             raise ValueError(f"GPU zvector {name} must be a bool")
@@ -888,10 +897,13 @@ def solve_gpu_zvector_response(
             )
     jk_context = uks_jk_response(hessian) if options.get("cache_jk") else nullcontext()
     with xc_context, jk_context:
+        if options.get("df_precond"):
+            guess["right"] = _df_preconditioner(hessian, diag_safe)
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
             rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo), **guess,
         )
+        guess.pop("right", None)  # Release the solve-local factors before the last response and H1.
         if not converged or not bool(cupy.isfinite(z_cp).all()):
             raise DeePHFCapabilityError(
                 f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "

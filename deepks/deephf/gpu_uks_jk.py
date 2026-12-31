@@ -5,6 +5,102 @@ from contextlib import contextmanager
 from .capabilities import DeePHFCapabilityError
 
 
+def _vo_factors(fitting, orbitals, omega, exchange, features, k_diag):
+    """Accumulate one exchange range and, for the full range, store B[ai,L].
+
+    Only same-spin exchange contributes to the diagonal. For a unit rotation
+    i -> a the two halves of the symmetric density give (aa|ii) + (ai|ai).
+    The transition charges of both spins instead share one Coulomb metric.
+    """
+    import cupy as cp
+    from gpu4pyscf.lib.cupy_helper import contract
+
+    with fitting.range_coulomb(omega) as df:
+        if df._cderi is None:
+            df.build(omega=omega)
+        # Allow room for the occupied, virtual and VO projections of a block.
+        width = df.get_blksize(extra=3 * df.nao**2, mem_fraction=0.2)
+        start = 0
+        for b, _ in df.loop(blksize=width):
+            stop = start + len(b)
+            offset = 0
+            for occupied, virtual in orbitals:
+                end = offset + virtual.shape[1] * occupied.shape[1]
+                bo = contract("Lpq,qi->piL", b, occupied)
+                ai = contract("piL,pa->aiL", bo, virtual)
+                if features is not None:
+                    features[offset:end, start:stop] = ai.reshape(-1, len(b))
+                if exchange:
+                    bv = contract("Lpq,qa->paL", b, virtual)
+                    aa = cp.einsum("paL,pa->aL", bv, virtual)
+                    ii = cp.einsum("piL,pi->iL", bo, occupied)
+                    diag = aa @ ii.T + cp.einsum("aiL,aiL->ai", ai, ai)
+                    k_diag[offset:end] += exchange * diag.ravel()
+                offset = end
+            start = stop
+        if features is not None and start != features.shape[1]:
+            raise DeePHFCapabilityError("incomplete DF preconditioner factors")
+
+
+def _df_preconditioner(hessian, diagonal):
+    """Return the fixed right map P^-1 D for a real single-device DF-UKS solve.
+
+    D is also the original left residual scaling denominator. P approximates
+    the VO Hessian with a diagonal H and the coupled DF Coulomb action 2 B B.T.
+    Use Woodbury in the retained auxiliary space, never a dense VO Hessian.
+    This approximation only selects Krylov directions, not the physical action.
+    """
+    import cupy as cp
+    import cupyx
+    from cupyx.scipy.linalg import solve_triangular
+    from gpu4pyscf.__config__ import num_devices
+    from gpu4pyscf.df.hessian import uks
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+
+    mf = hessian.base
+    if (type(hessian) is not uks.Hessian or num_devices != 1 or mf.mo_coeff.dtype != cp.float64
+            or getattr(mf, "only_dfj", False)):
+        raise DeePHFCapabilityError("df_precond requires a single-GPU real float64 DF-UKS reference")
+    if not bool(cp.all(diagonal > 0)):
+        raise DeePHFCapabilityError("df_precond requires positive shifted gaps. Disable it for inverted gaps.")
+
+    df = mf.with_df
+    if df._cderi is None:
+        df.build()
+    rank = df._cderi[0].shape[0]
+    size = diagonal.itemsize * rank * (diagonal.size + 2 * rank)
+    if not rank or size > get_avail_mem() // 4:
+        raise DeePHFCapabilityError(
+            f"DF preconditioner needs {size} bytes at rank {rank}. Disable df_precond."
+        )
+    orbitals = [(c[:, o > 0], c[:, ~(o > 0)]) for c, o in zip(mf.mo_coeff, mf.mo_occ)]
+    if sum(v.shape[1] * o.shape[1] for o, v in orbitals) != diagonal.size:
+        raise DeePHFCapabilityError("inconsistent DF preconditioner dimensions")
+    omega, alpha, hybrid = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
+    factors = cp.empty((diagonal.size, rank))
+    exchange = cp.zeros_like(diagonal)
+    _vo_factors(df, orbitals, None, hybrid, factors, exchange)
+    if omega and alpha != hybrid:
+        _vo_factors(df, orbitals, omega, alpha - hybrid, None, exchange)
+
+    # Retain at least a quarter of each gap in H: the exchange diagonal can
+    # exceed a small gap. This safeguard leaves D and the exact operator intact.
+    root = cp.sqrt(cp.maximum(diagonal - exchange, 0.25 * diagonal))
+    factors /= root[:, None]
+    gram = factors.T @ factors
+    gram[cp.diag_indices(rank)] += 0.5
+    with cupyx.errstate(linalg="raise"):
+        chol = cp.linalg.cholesky(gram)
+
+    def right(x):
+        y = (diagonal * x) / root
+        u = solve_triangular(chol, factors.T @ y, lower=True, check_finite=False)
+        v = solve_triangular(chol, u, trans="T", lower=True, check_finite=False)
+        return (y - factors @ v) / root
+
+    return right
+
+
 class UKSJKResponse:
     """Reuse B O and O.T B O as the trial orbitals change in GMRES.
 
