@@ -201,7 +201,7 @@ def _build_gpu_df_ks(
     controls = {}
     for args, supported in (
         (dft_args, {"xc", "disp", "atom_grid"}),
-        (scf_args, {"conv_tol", "conv_tol_grad", "max_cycle"}),
+        (scf_args, {"conv_tol", "conv_tol_grad", "max_cycle", "scf_xc"}),
     ):
         if args is not None:
             unknown = sorted(set(args) - supported)

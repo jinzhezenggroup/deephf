@@ -334,14 +334,23 @@ def build_gpu_df_ks_reference(
     max_cycle: int = 150,
     dm0=None,
     soscf_fallback: bool = True,
+    scf_xc: bool = False,
     unrestricted: bool | None = None,
     initial_reference=None,
     verbose: int | None = None,
     device=DEFAULT_CUDA_DEVICE,
 ):
-    """Build and converge a GPU4PySCF DF-RKS/UKS reference with robust SCF fallbacks."""
+    """Build a GPU4PySCF DF-KS reference, optionally batching UKS GGA XC matrices.
+
+    The accelerated integration is scoped to the first SCF solve. Stationarity
+    checks and any necessary recovery use the original GPU4PySCF integrator.
+    """
     spin = int(mol.spin)
     use_uks = spin != 0 if unrestricted is None else bool(unrestricted)
+    if not isinstance(scf_xc, bool):
+        raise ValueError("scf_xc must be a bool")
+    if scf_xc and not use_uks:
+        raise DeePHFCapabilityError("scf_xc requires a DF-UKS reference")
     if not use_uks and spin != 0:
         raise ValueError("restricted DF-KS requires molecular spin zero")
     if dm0 is not None and initial_reference is not None:
@@ -373,7 +382,13 @@ def build_gpu_df_ks_reference(
     if dm0 is not None:
         dm0 = cp.asarray(dm0)
 
-    mf.kernel(dm0=dm0)
+    if scf_xc:
+        from .gpu_uks_xc import scf_xc_context
+
+        with scf_xc_context(mf):
+            mf.kernel(dm0=dm0)
+    else:
+        mf.kernel(dm0=dm0)
     if not mf.converged or not _accept_stationary_gpu_ks(
         mf, mf.mo_coeff, mf.mo_occ, mf.e_tot
     ):
@@ -392,6 +407,7 @@ def build_gpu_df_ks_reference(
         "conv_tol_grad": conv_tol_grad,
         "max_cycle": max_cycle,
         "soscf_fallback": soscf_fallback,
+        "scf_xc": scf_xc,
         "verbose": mf.verbose,
     })
     return mf
@@ -552,6 +568,14 @@ def _memoize_xc_kernel(reference):
 def _validate_direct_h1(options):
     if "direct_h1" in options and not isinstance(options["direct_h1"], bool):
         raise ValueError("GPU zvector direct_h1 must be a bool")
+
+
+def _use_uks_xc(options):
+    """Only explicit requests replace the backend's native XC response."""
+    for name in ("direct_xc", "cache_occ"):
+        if name in options and not isinstance(options[name], bool):
+            raise ValueError(f"GPU zvector {name} must be a bool")
+    return options.get("direct_xc", False) or options.get("cache_occ", False)
 
 
 _DIRECT_H1_NLC_ERROR = "direct_h1=True is unsupported for nonlocal correlation (NLC/VV10) functionals"
@@ -826,7 +850,13 @@ def solve_gpu_zvector_response(
     diag_safe = cupy.where(
         cupy.abs(diag) >= 1.0e-3, diag, cupy.where(diag >= 0.0, 1.0e-3, -1.0e-3)
     )
-    with _memoize_xc_kernel(getattr(hessian, "base", reference)):
+    if _use_uks_xc(options):
+        from .gpu_uks_xc import uks_xc_response
+
+        xc_context = uks_xc_response(hessian, options)
+    else:
+        xc_context = _memoize_xc_kernel(getattr(hessian, "base", reference))
+    with xc_context:
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
             rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo),
