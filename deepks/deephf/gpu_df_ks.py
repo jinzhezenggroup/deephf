@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial, wraps
 import hashlib
@@ -18,6 +18,9 @@ from deepks.gpu import DEFAULT_CUDA_DEVICE, as_numpy, require_cuda_device
 
 from .capabilities import DeePHFCapabilityError
 from .contracts import integer_control, real_control, update_digest
+from .gpu_uks_jk import (
+    _df_jk_zvector_contraction, _df_preconditioner, _direct_jk_contraction, uks_jk_response,
+)
 
 
 def _qualified_name(cls) -> str:
@@ -334,14 +337,23 @@ def build_gpu_df_ks_reference(
     max_cycle: int = 150,
     dm0=None,
     soscf_fallback: bool = True,
+    scf_xc: bool = False,
     unrestricted: bool | None = None,
     initial_reference=None,
     verbose: int | None = None,
     device=DEFAULT_CUDA_DEVICE,
 ):
-    """Build and converge a GPU4PySCF DF-RKS/UKS reference with robust SCF fallbacks."""
+    """Build a GPU4PySCF DF-KS reference, optionally batching UKS GGA XC matrices.
+
+    The accelerated integration is scoped to the first SCF solve. Stationarity
+    checks and any necessary recovery use the original GPU4PySCF integrator.
+    """
     spin = int(mol.spin)
     use_uks = spin != 0 if unrestricted is None else bool(unrestricted)
+    if not isinstance(scf_xc, bool):
+        raise ValueError("scf_xc must be a bool")
+    if scf_xc and not use_uks:
+        raise DeePHFCapabilityError("scf_xc requires a DF-UKS reference")
     if not use_uks and spin != 0:
         raise ValueError("restricted DF-KS requires molecular spin zero")
     if dm0 is not None and initial_reference is not None:
@@ -373,7 +385,13 @@ def build_gpu_df_ks_reference(
     if dm0 is not None:
         dm0 = cp.asarray(dm0)
 
-    mf.kernel(dm0=dm0)
+    if scf_xc:
+        from .gpu_uks_xc import scf_xc_context
+
+        with scf_xc_context(mf):
+            mf.kernel(dm0=dm0)
+    else:
+        mf.kernel(dm0=dm0)
     if not mf.converged or not _accept_stationary_gpu_ks(
         mf, mf.mo_coeff, mf.mo_occ, mf.e_tot
     ):
@@ -392,6 +410,7 @@ def build_gpu_df_ks_reference(
         "conv_tol_grad": conv_tol_grad,
         "max_cycle": max_cycle,
         "soscf_fallback": soscf_fallback,
+        "scf_xc": scf_xc,
         "verbose": mf.verbose,
     })
     return mf
@@ -432,17 +451,31 @@ def _validate_response_occupations(occupation, *, restricted) -> None:
         )
 
 
-def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None):
-    """Solve a real system from zero with left-preconditioned GMRES.
+def _gpu_preconditioned_gmres(
+    matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None, x0=None, info=None,
+    right=None,
+):
+    """Solve a real system with left scaling and an optional fixed right preconditioner.
+
+    Arnoldi acts on L A R. The initial trial, accumulated solution and restart
+    checks stay in physical coordinates. R must be linear and fixed over a
+    solve, so a single application to each cycle's update suffices.
 
     Return the solution, convergence flag, number of operator applications, and
     relative preconditioned residual (estimated by Givens rotations within a
-    cycle). Explicit residual evaluations at restarts also count toward max_iter.
+    cycle). The initial trial and explicit residuals at restarts count toward
+    max_iter. All stopping tests are relative to the original preconditioned RHS.
     """
     rhs = xp.asarray(rhs, dtype=xp.float64)
     solution = xp.zeros_like(rhs)
     residual = apply_precond(rhs)
     beta = rhs_norm = float(xp.linalg.norm(residual))
+    if info is not None:
+        info.update(z_start="zero", z_initial_relative_residual=0.0 if beta == 0 else 1.0)
+    if x0 is not None:
+        x0 = xp.asarray(x0, dtype=rhs.dtype)
+        if x0.shape != rhs.shape:
+            raise ValueError("GMRES x0 shape must match rhs")
     if beta == 0.0:
         return solution, True, 0, 0.0
     if not np.isfinite(beta):
@@ -452,20 +485,36 @@ def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter,
         restart = min(max(max_iter, 200), rhs.size)
     if restart <= 0 or max_iter <= 0:
         raise ValueError("GMRES restart and max_iter must be positive")
+    matvecs = 0
+    if x0 is not None and max_iter > 1:
+        trial_norm = np.inf
+        if bool(xp.isfinite(x0).all()):
+            trial = apply_precond(rhs - matvec(x0))
+            matvecs += 1
+            trial_norm = float(xp.linalg.norm(trial))
+        if trial_norm < rhs_norm:
+            solution, residual, beta = x0.copy(), trial, trial_norm
+        if info is not None:
+            info.update(
+                z_start="projected" if trial_norm < rhs_norm else "rejected",
+                z_initial_relative_residual=trial_norm / rhs_norm if np.isfinite(trial_norm) else None,
+            )
+        if beta / rhs_norm <= rtol:
+            return solution, True, matvecs, beta / rhs_norm
     width = min(restart, max_iter, rhs.size)
     basis = xp.empty((width, rhs.size), dtype=rhs.dtype)
     hessenberg = np.zeros((width + 1, width))
     cosines, sines = np.empty(width), np.empty(width)
     rotated_rhs = np.empty(width + 1)
 
-    matvecs = 0
-    rel_res = 1.0
+    rel_res = beta / rhs_norm
     while matvecs < max_iter and rel_res > rtol:
         steps = min(width, max_iter - matvecs)
         basis[0] = residual / beta
         rotated_rhs[0] = beta
         for j in range(steps):
-            w = apply_precond(matvec(basis[j]))
+            direction = basis[j] if right is None else right(basis[j])
+            w = apply_precond(matvec(direction))
             matvecs += 1
             # Two MGS passes (DGKS reorthogonalization). Accumulate both
             # projections on device before transferring the small column.
@@ -502,7 +551,8 @@ def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter,
 
         used = j + 1
         weights = np.linalg.solve(hessenberg[:used, :used], rotated_rhs[:used])
-        solution += xp.asarray(weights) @ basis[:used]
+        update = xp.asarray(weights) @ basis[:used]
+        solution += update if right is None else right(update)
         if rel_res <= rtol or matvecs == max_iter:
             break
         residual = apply_precond(rhs - matvec(solution))
@@ -554,6 +604,24 @@ def _validate_direct_h1(options):
         raise ValueError("GPU zvector direct_h1 must be a bool")
 
 
+def _use_uks_xc(options):
+    """Only explicit requests replace the backend's native XC response."""
+    return options.get("direct_xc", False) or options.get("cache_occ", False)
+
+
+def _validate_uks_options(options, *, family=None):
+    names = ("direct_xc", "cache_occ", "cache_jk", "direct_jk", "df_precond")
+    for name in names:
+        if name in options and not isinstance(options[name], bool):
+            raise ValueError(f"GPU zvector {name} must be a bool")
+    if family is not None and any(options.get(name) for name in names):
+        if family != "uks":
+            enabled = ", ".join(name for name in names if options.get(name))
+            raise ValueError(f"{enabled} require GPU DF-UKS")
+        if options.get("direct_jk") and options.get("direct_h1") is False:
+            raise ValueError("direct_jk requires direct_h1")
+
+
 _DIRECT_H1_NLC_ERROR = "direct_h1=True is unsupported for nonlocal correlation (NLC/VV10) functionals"
 
 
@@ -579,41 +647,6 @@ def _use_direct_h1(reference, hessian, options):
     if requested and not supported:
         raise DeePHFCapabilityError("direct_h1=True requires a GPU4PySCF DF reference")
     return supported
-
-
-def _df_jk_zvector_contraction(reference, dm_plus, dm_minus, scale, *, restricted):
-    """Polarize the quadratic DF energy gradient, sharing each range's integrals.
-
-    Both spin kernels already differentiate the energy including its 1/2.
-    Bypass the public wrapper, which resets the SCF fitting object on each call.
-    """
-    from gpu4pyscf.df.grad import rhf, uhf
-    from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
-    from gpu4pyscf.gto.mole import SortedMole
-
-    fitting = reference.with_df
-    mol, auxmol = fitting.mol, fitting.auxmol
-    if auxmol is None:
-        from pyscf.df.addons import make_auxmol
-
-        auxmol = make_auxmol(mol, fitting.auxbasis)
-    kernel = rhf._jk_energy_per_atom if restricted else uhf._jk_energy_per_atom
-
-    def polarize(omega, j_factor, k_factor):
-        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
-            sorted_mol = SortedMole.from_mol(mol, decontract=True)
-            opt = Int3c2eOpt(sorted_mol, auxmol).build()
-        kwargs = dict(j_factor=j_factor, k_factor=k_factor, hermi=1, auxbasis_response=True)
-        return (kernel(opt, dm_plus, **kwargs) - kernel(opt, dm_minus, **kwargs)) / (2 * scale)
-
-    if not hasattr(reference, "xc"):
-        return polarize(0, 1, 1)
-    ni = reference._numint
-    omega, alpha, hybrid = ni.rsh_and_hybrid_coeff(reference.xc, spin=mol.spin)
-    result = polarize(0, 1, hybrid)
-    if omega != 0 and ni.libxc.is_hybrid_xc(reference.xc):
-        result += polarize(omega, 0, alpha - hybrid)
-    return result
 
 
 def _xc_energy_gradient(gradient, dm, *, restricted):
@@ -649,7 +682,7 @@ def _compact_jk_factors(dm):
 
 
 def _direct_h1_zvector_contraction(
-    reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, *, restricted,
+    reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, *, restricted, direct_jk=False,
 ):
     """Contract Z with the fixed-density Fock derivative without forming H1.
 
@@ -699,9 +732,12 @@ def _direct_h1_zvector_contraction(
             factor_r=cupy.concatenate((mixed, occupied), axis=-1),
         )
 
-    result += _df_jk_zvector_contraction(
-        reference, jk_density(scale), jk_density(-scale), scale, restricted=restricted
-    )
+    if direct_jk:
+        result += _direct_jk_contraction(reference, occupied, virtual_z, dm0, one_sided)
+    else:
+        result += _df_jk_zvector_contraction(
+            reference, jk_density(scale), jk_density(-scale), scale, restricted=restricted
+        )
     result = cupy.asarray(result)
     if hasattr(reference, "xc"):
         gradient.grids = hessian.grids if hessian.grids is not None else reference.grids
@@ -724,8 +760,62 @@ def _direct_h1_zvector_contraction(
     return result
 
 
+def _project_zvector(transitions, cross, coeffs, occ_idx, vir_idx, xp):
+    """Project old AO transition matrices onto the new spin-resolved VO spaces.
+
+    The cross overlap is ordered (new AO, old AO). Using the unsymmetrized
+    transition preserves the two distinct occupied and virtual indices,
+    independently of orbital signs and rotations within either subspace.
+    """
+    cross = xp.asarray(cross, dtype=xp.float64)
+    return xp.concatenate([
+        ((c[:, v].T @ cross) @ t @ (cross.T @ c[:, o])).ravel()
+        for t, c, o, v in zip(transitions, coeffs, occ_idx, vir_idx, strict=True)
+    ])
+
+
+def _contract_zvector_gradient(
+    reference, hessian, coefficient, occupation, coeffs, occ_idx, vir_idx, energies,
+    pots, z_blocks, pi_oo_list, nmo, nocc, weight, *, restricted, direct_h1, direct_jk,
+    overlap_derivative, cupy,
+):
+    """Combine H1 and overlap derivatives with the converged Z-vector blocks."""
+    if direct_h1:
+        grad_resp = -_direct_h1_zvector_contraction(
+            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks,
+            restricted=restricted, direct_jk=direct_jk,
+        )
+        shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
+    else:
+        h1mo = hessian.make_h1(coefficient, occupation)
+        h1s = (h1mo,) if restricted else h1mo
+        shapes = tuple(block.shape for block in h1s)
+        grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
+    s1s = (
+        (overlap_derivative(coefficient, occupation, shapes[0]),)
+        if restricted else overlap_derivative(coefficient, occupation, shapes)
+    )
+    for s, z_s in enumerate(z_blocks):
+        c_occ = coeffs[s][:, occ_idx[s]]
+        e_occ = energies[s][occ_idx[s]]
+        s1_vo = s1s[s][:, :, vir_idx[s], :]
+        s1_oo = s1s[s][:, :, occ_idx[s], :]
+        # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
+        vo_term = s1_vo * e_occ
+        if not direct_h1:
+            vo_term = vo_term - h1s[s][:, :, vir_idx[s], :]
+        grad_resp += cupy.einsum("ai,bxai->bx", z_s, vo_term)
+        # 2) OO Pulay and induced-potential response. The 0.5 factor matches
+        # the PySCF/GPU4PySCF vind convention for the S1_oo term.
+        oo_v = c_occ.T @ pots[s] @ c_occ
+        grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
+        grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
+    return grad_resp
+
+
 def solve_gpu_zvector_response(
     reference, potentials_cp, options, *, restricted: bool, prepare_hessian, overlap_derivative,
+    z_context=None,
 ):
     """Return the scalar Z-vector relaxation gradient and GMRES matvec count.
 
@@ -733,6 +823,7 @@ def solve_gpu_zvector_response(
     native response, with one AO potential for RHF/RKS or two for UHF/UKS.
     """
     _validate_direct_h1(options)
+    _validate_uks_options(options)
     if "cphf_tolerance" not in options:
         default_rtol = min(float(getattr(reference, "conv_tol_cpscf", 1.0e-10)), 1.0e-10)
         options = {**options, "cphf_tolerance": default_rtol}
@@ -753,6 +844,13 @@ def solve_gpu_zvector_response(
     mo_energy = reference.mo_energy
     hessian = prepare_hessian()
     direct_h1 = _use_direct_h1(reference, hessian, options)
+    if options.get("direct_jk"):
+        from gpu4pyscf.__config__ import num_devices
+
+        if restricted or not direct_h1 or not hasattr(reference, "xc") or num_devices != 1:
+            raise DeePHFCapabilityError("direct_jk requires a single-GPU DF-UKS direct_h1 calculation")
+        if coefficient.dtype != cupy.float64:
+            raise DeePHFCapabilityError("direct_jk requires real float64 reference orbitals")
     vind = hessian.gen_vind(coefficient, occupation)
 
     weight = 2.0 if restricted else 1.0
@@ -826,11 +924,28 @@ def solve_gpu_zvector_response(
     diag_safe = cupy.where(
         cupy.abs(diag) >= 1.0e-3, diag, cupy.where(diag >= 0.0, 1.0e-3, -1.0e-3)
     )
-    with _memoize_xc_kernel(getattr(hessian, "base", reference)):
+    if _use_uks_xc(options):
+        from .gpu_uks_xc import uks_xc_response
+
+        xc_context = uks_xc_response(hessian, options)
+    else:
+        xc_context = _memoize_xc_kernel(getattr(hessian, "base", reference))
+    guess = {}
+    if z_context is not None:
+        guess["info"] = z_context
+        if "seed" in z_context:
+            guess["x0"] = _project_zvector(
+                *z_context.pop("seed"), coeffs, occ_idx, vir_idx, cupy
+            )
+    jk_context = uks_jk_response(hessian) if options.get("cache_jk") else nullcontext()
+    with xc_context, jk_context:
+        if options.get("df_precond") and bool(cupy.any(rhs_z)):
+            guess["right"] = _df_preconditioner(hessian, diag_safe)
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
-            rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo),
+            rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo), **guess,
         )
+        guess.pop("right", None)  # Release the solve-local factors before the last response and H1.
         if not converged or not bool(cupy.isfinite(z_cp).all()):
             raise DeePHFCapabilityError(
                 f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "
@@ -858,36 +973,18 @@ def solve_gpu_zvector_response(
             )
 
     z_blocks = tuple(_vo_blocks(z_cp))
-    if direct_h1:
-        grad_resp = -_direct_h1_zvector_contraction(
-            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted
+    if z_context is not None:
+        z_context["z_relative_residual"] = (
+            float(residual_norm / target_norm) * rtol if float(target_norm) else 0.0
         )
-        shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
-    else:
-        h1mo = hessian.make_h1(coefficient, occupation)
-        h1s = (h1mo,) if restricted else h1mo
-        shapes = tuple(block.shape for block in h1s)
-        grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
-    if restricted:
-        s1s = (overlap_derivative(coefficient, occupation, shapes[0]),)
-    else:
-        s1s = overlap_derivative(coefficient, occupation, shapes)
-
-    for s, z_s in enumerate(z_blocks):
-        c_occ = coeffs[s][:, occ_idx[s]]
-        e_occ = energies[s][occ_idx[s]]
-        s1_vo = s1s[s][:, :, vir_idx[s], :]
-        s1_oo = s1s[s][:, :, occ_idx[s], :]
-
-        # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
-        vo_term = s1_vo * e_occ
-        if not direct_h1:
-            vo_term = vo_term - h1s[s][:, :, vir_idx[s], :]
-        grad_resp += cupy.einsum("ai,bxai->bx", z_s, vo_term)
-        # 2) OO Pulay and induced-potential response. The 0.5 factor matches
-        # the PySCF/GPU4PySCF vind convention for the S1_oo term.
-        oo_v = c_occ.T @ pots[s] @ c_occ
-        grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
-        grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
-
+        z_context["transitions"] = tuple(
+            c[:, v] @ z @ c[:, o].T
+            for c, o, v, z in zip(coeffs, occ_idx, vir_idx, z_blocks, strict=True)
+        )
+    grad_resp = _contract_zvector_gradient(
+        reference, hessian, coefficient, occupation, coeffs, occ_idx, vir_idx, energies,
+        pots, z_blocks, pi_oo_list, nmo, nocc, weight, restricted=restricted,
+        direct_h1=direct_h1, direct_jk=options.get("direct_jk", False),
+        overlap_derivative=overlap_derivative, cupy=cupy,
+    )
     return grad_resp, int(matvecs)

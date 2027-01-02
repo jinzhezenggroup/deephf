@@ -21,10 +21,16 @@ The `direct` backend constructs the complete coordinate-wise first-order density
 
 The strict CPU RKS and UKS tier uses normalized `LDA_X + LDA_C_VWN`, native LibXC 7.0.0, and the characterized deterministic unpruned atom-centered grid configured by the public workflow.
 
-For GPU4PySCF DF-RKS or DF-UKS references (constructed via `deepks.deephf.gpu_df_ks.build_gpu_df_ks_reference`, defaulting to `xc="wb97x"`, `disp="d3bj"`, `auxbasis="def2-svp-jkfit"`, and an unpruned `(75, 302)` grid with multi-stage SCF recovery), `method.gradient(backend="zvector")` solves the orbital adjoint on GPU with auxiliary-basis, integration-grid, and XC-kernel memoization support:
+For GPU4PySCF DF-RKS or DF-UKS references (constructed via `deepks.deephf.gpu_df_ks.build_gpu_df_ks_reference`, defaulting to `xc="wb97x"`, `disp="d3bj"`, `auxbasis="def2-svp-jkfit"`, and an unpruned `(75, 302)` grid with multi-stage SCF recovery), `method.gradient(backend="zvector")` solves the orbital adjoint on GPU with auxiliary-basis, integration-grid, and XC-kernel memoization support.
 
+The optional SCF and response XC contractions below require the default CuPy CUDA stream. GPU4PySCF 1.8 uses a grid scaling helper without a stream argument.
+
+- **SCF XC matrix construction** is independently selectable with `build_gpu_df_ks_reference(mol, scf_xc=True)` or `scf_args={"scf_xc": True}` in the GPU DF-UKS workflow. The opt-in path batches the two spin potentials and splits the grid reduction of small AO blocks in double precision. It uses the selected grid and supports real single-GPU UKS GGAs (including hybrids) without nonlocal correlation. The original integrator checks stationarity and handles any SCF recovery. Scanners retain this choice across frames. The default is `False`.
+- **DF-UKS Z-vector preconditioning** is enabled with `method.gradient(backend="zvector", df_precond=True)` or `adjoint_options={"df_precond": True}`. On a single GPU with real FP64 DF-UKS, it uses the coupled density-fitted Coulomb response and a same-spin exchange diagonal to choose GMRES directions. The exact response, the original gap-scaled residual test and the optional physical residual test are unchanged. The approximation retains at least one quarter of each positive shifted gap. It stores a VO-by-auxiliary matrix and an auxiliary Cholesky factor for one solve. For inverted gaps or inadequate memory, use the default `df_precond=False`.
+- **DF-UKS J/K contractions** have two independent, off-by-default controls for real double-precision single-GPU Z-vector gradients. `cache_jk=True` retains the occupied projections of the fitting factors within one response solve, separately for each exchange range. If the memory guard rejects the cache, use `cache_jk=False`. `direct_jk=True` requires direct H₁ and uses native bilinear density-pair derivatives for Coulomb and spin-resolved exchange, including auxiliary-basis response. Pass these flags in `adjoint_options` or to `method.gradient(backend="zvector", cache_jk=True, direct_jk=True)`.
 - **Direct nuclear $H_1$ contraction (`direct_h1`)** avoids storing $3N$ Fock perturbation matrices on GPU. Native GPU4PySCF DF references without nonlocal correlation use it by default, evaluating Coulomb and exchange by polarization and XC by central density differences at fixed geometry. Pass `direct_h1=False` to use explicit `make_h1` or `direct_h1=True` to require direct contraction. NLC/VV10 functionals default to `make_h1` to preserve reference-density grid screening and raise `DeePHFCapabilityError` if `direct_h1=True`.
 - **Opt-in response grids (`response_grid`, `cphf_grid`)**: Default to `None` (the primary SCF grid). `response_grid` sets the quadrature for both `make_h1` and `vind`, whereas `cphf_grid` overrides `vind` alone (accepting `None`, a grid level `0–9`, or a `(n_rad, n_ang)` tuple), alongside `cphf_tolerance` (default `<= 1e-10`).
+- **Single-GPU DF-UKS GGA response** supports two independent opt-ins for real double-precision references without nonlocal correlation. `direct_xc=True` applies each XC response potential directly to the occupied orbitals, including both symmetric terms. `cache_occ=True` retains the occupied orbital values and first spatial derivatives across the iterations of one solve. Its extra storage is approximately `32 * ngrids * (nalpha + nbeta)` bytes; if the memory guard rejects the cache, use `cache_occ=False`. With either option enabled, the two spin channels share the AO projection and the grid weights are applied to the XC kernel once per solve. A CuPy kernel contracts the eight GGA components per grid point in double precision. Both default to `False`. These switches preserve the selected response grid, convergence tolerances and nuclear derivative path. Pass them in `adjoint_options` or to `method.gradient(backend="zvector", direct_xc=True, cache_occ=True)`.
 - **Electronic-state diagnostics (`StateTracker`)**: Reuse a `deepks.deephf.state_tracker.StateTracker` in `method.state_diagnostics(tracker=tracker)` across geometries to monitor natural-orbital occupations, occupied-subspace continuity, and ⟨S²⟩ (including broken-symmetry singlets) via a fused occupied-SVD audit for orthonormal integer determinants. Set `overlap_mode` to `"cartesian"` (default), `"lowdin"`, or `"auto"`, and pass the lowest orbital-Hessian eigenvalue as `lam_min` to flag a near-singular or unstable state. Löwdin overlaps require matching atom order and AO basis. Automatic mode switches to Löwdin above `auto_lowdin_disp_A=0.10` Å only when both match.
 
 The public inference result contains:
@@ -227,6 +233,18 @@ energy = method.kernel()                   # Hartree, with averaged elemental of
 forces = method.forces(backend="zvector")  # Hartree/Bohr, one shared adjoint solve
 atoms.calc = DeePHFCalculator(method, backend="zvector")
 ```
+
+For consecutive geometries, opt into a projected adjoint initial guess with
+`method.nuc_grad_method(backend="zvector").as_scanner(warm_start_z=True)`
+or `DeePHFCalculator(method, backend="zvector", warm_start_z=True)`.
+Each successful scanner call advances the anchor, including successful trial
+geometries. The first solve starts from zero. Subsequent solves transport the
+spin-resolved occupied–virtual transition through the cross-geometry AO overlap.
+An initial guess that fails to reduce the preconditioned residual is discarded.
+Its operator call still counts toward the GMRES budget. The final residual
+uses the original right-hand side and tolerance. Scanner records report
+`z_start`, and for a solve, `z_initial_relative_residual` and `z_relative_residual`.
+This option defaults to false and does not change the SCF initial guess.
 
 Set `direct_h1=False, cphf_grid=None, cphf_tolerance=1e-10` (in `adjoint_options`
 or per call via `method.forces(backend="zvector", ...)`) for the explicit-`make_h1`,

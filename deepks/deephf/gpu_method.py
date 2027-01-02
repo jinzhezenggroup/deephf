@@ -47,6 +47,7 @@ from .gpu_df_ks import (
     _recover_gpu_df_ks as _recover_gpu_df_ks,
     _solver_controls,
     _validate_direct_h1,
+    _validate_uks_options,
     _validate_response_occupations,
     build_gpu_df_ks_reference,
     solve_gpu_zvector_response,
@@ -63,22 +64,14 @@ GPU_REFERENCE_TYPES = {
 }
 RESTRICTED_FAMILIES = frozenset(("rhf", "rks"))
 DFT_FAMILIES = frozenset(("rks", "uks"))
-SUPPORTED_RESPONSE_OPTIONS = frozenset(
-    (
-        "cphf_tolerance",
-        "residual_tolerance",
-        "invariant_tolerance",
-        "orbital_gap_tolerance",
-        "max_cycle",
-        "max_refinement_cycles",
-        "level_shift",
-        "coordinate_block_size",
-        "direct_h1",
-    )
-)
+SUPPORTED_RESPONSE_OPTIONS = frozenset((
+    "cphf_tolerance", "residual_tolerance", "invariant_tolerance", "orbital_gap_tolerance",
+    "max_cycle", "max_refinement_cycles", "level_shift", "coordinate_block_size", "direct_h1",
+))
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
     ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
-     "cphf_grid", "response_grid", "direct_h1")
+     "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ", "cache_jk", "direct_jk",
+     "df_precond")
 )
 
 
@@ -756,7 +749,7 @@ class GPUDeePHF:
         self._operation_counts["gpu_direct_response_solves"] = 1
         return result
 
-    def _zvector_response_gradient(self, potentials_cp, options):
+    def _zvector_response_gradient(self, potentials_cp, options, *, z_context=None):
         """Evaluate one merged orbital-relaxation gradient and record its cost."""
         restricted = self.reference_family in RESTRICTED_FAMILIES
         overlap_derivative = (
@@ -774,13 +767,14 @@ class GPUDeePHF:
                 make_h1_grid=make_h1_grid, cphf_grid=cphf_grid
             ),
             overlap_derivative=overlap_derivative,
+            **({"z_context": z_context} if z_context is not None else {}),
         )
         self._operation_counts["gpu_zvector_solves"] = 1
         self._operation_counts["gpu_zvector_matvecs"] = matvecs
         return grad_resp
 
     def _analytic_gradient(
-        self, atom_indices=None, response_options=None, *, backend="direct"
+        self, atom_indices=None, response_options=None, *, backend="direct", z_context=None,
     ) -> np.ndarray:
         effective_options = self._gradient_solver_options(backend, response_options)
         self._evaluate_model()
@@ -792,13 +786,14 @@ class GPUDeePHF:
         ):
             import cupy
 
+            z_args = {"z_context": z_context} if z_context is not None else {}
             native_driver = self._native_gradient_driver()
             native = cupy.asarray(native_driver.kernel(), dtype=cupy.float64)
             if self._is_spin_model:
                 explicit = cupy.asarray(self._spin_explicit, dtype=cupy.float64)
                 pot_cp = cupy.asarray(self._spin_potential, dtype=cupy.float64)
                 if backend == "zvector":
-                    response = self._zvector_response_gradient(pot_cp, effective_options)
+                    response = self._zvector_response_gradient(pot_cp, effective_options, **z_args)
                 else:
                     spin_resp = self._density_response(
                         effective_options, return_spin_components=True
@@ -817,7 +812,7 @@ class GPUDeePHF:
                 obj_cp = cupy_from_torch(objective)
                 if backend == "zvector":
                     pot_in = obj_cp if self.reference_family in RESTRICTED_FAMILIES else (obj_cp, obj_cp)
-                    response = self._zvector_response_gradient(pot_in, effective_options)
+                    response = self._zvector_response_gradient(pot_in, effective_options, **z_args)
                 else:
                     response_density = self._density_response(effective_options)
                     response = cupy.einsum(
@@ -825,6 +820,8 @@ class GPUDeePHF:
                     )
                 total = native + cupy_from_torch(explicit) + response
             else:
+                if z_context is not None:
+                    z_context["z_start"] = "skipped"
                 total = native
             if (
                 total.shape != (self.mol.natm, 3)
@@ -869,11 +866,13 @@ class GPUDeePHF:
         adjoint_options = getattr(self, "adjoint_options", {})
         for source, controls in (("response", options), ("adjoint", adjoint_options)):
             _validate_direct_h1(controls)
+            _validate_uks_options(controls)
             unknown = sorted(set(controls) - _ZVECTOR_RESPONSE_OPTIONS)
             if unknown:
                 raise ValueError(f"unsupported GPU zvector {source} options: {', '.join(unknown)}")
         # Keep supported response settings as defaults for existing GPU callers.
         effective = {**self.response_options, **adjoint_options, **(overrides or {})}
+        _validate_uks_options(effective, family=self.reference_family)
         for name in ("cphf_grid", "response_grid"):
             _validate_response_grid_option(effective.get(name), name, family=self.reference_family)
         return effective
@@ -896,6 +895,11 @@ class GPUDeePHF:
         H1 and vind. An explicit cphf_grid overrides it for vind alone.
         Each accepts a grid level (0–9), a (radial, angular) point-count tuple,
         or None for the primary SCF grid.
+        Single-GPU real FP64 DF-UKS Z-vectors can opt into GGA-only (non-NLC)
+        direct XC action (direct_xc) and occupied grid caching (cache_occ),
+        cached DF J/K factors (cache_jk), direct_h1 bilinear J/K nuclear
+        contractions (direct_jk), and a DF right preconditioner (df_precond)
+        retaining the original gap-scaled residual. All default to False.
         """
         if backend not in ("direct", "zvector"):
             raise DeePHFCapabilityError(
@@ -951,11 +955,12 @@ class GPUDeePHFGradients:
         self.mol = method.mol
         self.de = None
 
-    def kernel(self, atmlst=None) -> np.ndarray:
+    def kernel(self, atmlst=None, *, _z_context=None) -> np.ndarray:
         self.de = self.base._analytic_gradient(
             atmlst,
             response_options=self.response_options,
             backend=self.backend,
+            **({"z_context": _z_context} if _z_context is not None else {}),
         )
         return self.de.copy()
 
@@ -975,13 +980,7 @@ class GPUDeePHFGradients:
 
 
 __all__ = [
-    "GPUDeePHF",
-    "GPUDeePHFGradients",
-    "GPURKSDeePHF",
-    "GPUUHFDeePHF",
-    "GPUUKSDeePHF",
-    "GPU_METHOD_CLASSES",
-    "build_gpu_df_ks_reference",
-    "gpu_reference_family",
-    "is_gpu_reference",
+    "GPUDeePHF", "GPUDeePHFGradients", "GPURKSDeePHF", "GPUUHFDeePHF",
+    "GPUUKSDeePHF", "GPU_METHOD_CLASSES", "build_gpu_df_ks_reference",
+    "gpu_reference_family", "is_gpu_reference",
 ]

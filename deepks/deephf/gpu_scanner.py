@@ -12,6 +12,7 @@ from deepks.gpu import as_numpy
 from .capabilities import DeePHFCapabilityError
 from .contracts import (
     RootContinuityError,
+    _occupied_subspace_evidence,
     occupied_coefficients,
     occupied_subspace_overlaps,
     validate_root_overlap_tolerance,
@@ -49,7 +50,7 @@ class GPUDeePHFScannerError(RuntimeError):
 
 
 class GPUDeePHFGradientScanner:
-    """Evaluate one continuous GPU DeePHF energy-and-gradient trajectory."""
+    """Evaluate a continuous trajectory, optionally transporting the last accepted Z."""
 
     @classmethod
     def from_method(
@@ -59,6 +60,7 @@ class GPUDeePHFGradientScanner:
         backend="direct",
         backend_options=None,
         root_overlap_tolerance=0.5,
+        warm_start_z=False,
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("the GPU scanner requires a GPUDeePHF method")
@@ -75,6 +77,7 @@ class GPUDeePHFGradientScanner:
             backend=backend,
             backend_options=backend_options,
             root_overlap_tolerance=root_overlap_tolerance,
+            warm_start_z=warm_start_z,
         )
 
     def __init__(
@@ -85,11 +88,18 @@ class GPUDeePHFGradientScanner:
         backend="direct",
         backend_options=None,
         root_overlap_tolerance=0.5,
+        warm_start_z=False,
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("the GPU scanner requires a GPUDeePHF method")
         if backend not in ("direct", "zvector"):
             raise ValueError("the GPU scanner requires the direct or zvector backend")
+        if not isinstance(warm_start_z, bool):
+            raise ValueError("warm_start_z must be a bool")
+        if warm_start_z and backend != "zvector":
+            raise ValueError("warm_start_z requires the zvector backend")
+        self.warm_start_z = warm_start_z
+        self._anchor_z = None
         self.family = method.reference_family
         self.dft_args = deepcopy(getattr(method.reference, "_deepks_dft_args", None))
         self._df_ks_spec = deepcopy(getattr(method.reference, "_deepks_df_ks_spec", None))
@@ -234,7 +244,7 @@ class GPUDeePHFGradientScanner:
             verbose=getattr(previous_reference, "verbose", 0),
         )
 
-    def _root_evidence(self, reference, initial_guess_source):
+    def _root_evidence(self, reference, initial_guess_source, z_context=None):
         occupations = np.array(as_numpy(reference.mo_occ), copy=True)
         candidate_occupied = occupied_coefficients(
             as_numpy(reference.mo_coeff),
@@ -247,12 +257,14 @@ class GPUDeePHFGradientScanner:
         if initial_guess_source == "existing_reference":
             overlaps = tuple(1.0 for _ in candidate_occupied)
         else:
-            overlaps = occupied_subspace_overlaps(
+            overlaps, cross = _occupied_subspace_evidence(
                 self._anchor_reference.mol,
                 self._anchor_occupied,
                 reference.mol,
                 candidate_occupied,
             )
+            if z_context is not None and self._anchor_z is not None:
+                z_context["seed"] = (self._anchor_z, cross.T)
         minimum_overlap = float(min(overlaps))
         if minimum_overlap < self.root_overlap_tolerance:
             raise RootContinuityError(
@@ -284,12 +296,12 @@ class GPUDeePHFGradientScanner:
         candidate_occupied,
         state_fingerprint,
     ) -> None:
+        density = reference.make_rdm1().copy()
+        occupied = tuple(value.copy() for value in candidate_occupied)
         self._anchor_reference = reference
-        self._anchor_density = reference.make_rdm1().copy()
+        self._anchor_density = density
         self._anchor_occupations = occupations
-        self._anchor_occupied = tuple(
-            value.copy() for value in candidate_occupied
-        )
+        self._anchor_occupied = occupied
         self._anchor_state_fingerprint = state_fingerprint
         self._initial_method = None
         self.mol = reference.mol
@@ -302,12 +314,14 @@ class GPUDeePHFGradientScanner:
         self._clear_public_result()
         molecule = self._molecule(mol_or_coordinates)
         reference, initial_guess_source = self._candidate_reference(molecule)
+        # Keep guesses separate from numerical options and gradient cache keys.
+        z_context = {} if self.warm_start_z else None
         (
             occupations,
             candidate_occupied,
             overlaps,
             minimum_overlap,
-        ) = self._root_evidence(reference, initial_guess_source)
+        ) = self._root_evidence(reference, initial_guess_source, z_context)
         method = self._candidate_method(reference, initial_guess_source)
         energy = float(method.kernel())
         gradient_driver = method.nuc_grad_method(
@@ -315,9 +329,8 @@ class GPUDeePHFGradientScanner:
             retain_details=False,
             **deepcopy(self.backend_options),
         )
-        gradient = np.asarray(
-            gradient_driver.kernel(atmlst=atmlst), dtype=np.float64
-        )
+        kwargs = {"_z_context": z_context} if self.warm_start_z else {}
+        gradient = np.asarray(gradient_driver.kernel(atmlst=atmlst, **kwargs), dtype=np.float64)
         expected_atoms = molecule.natm if atmlst is None else len(tuple(atmlst))
         if (
             not np.isfinite(energy)
@@ -353,6 +366,14 @@ class GPUDeePHFGradientScanner:
             candidate_occupied,
             state_fingerprint,
         )
+        if z_context is not None:
+            # A cached first-frame gradient may have performed no solve.
+            # Commit only a validated candidate, never a failed trial.
+            self._anchor_z = z_context.pop("transitions", None)
+            record["z_start"] = z_context.get("z_start", "cached")
+            for name in ("z_initial_relative_residual", "z_relative_residual"):
+                if name in z_context:
+                    record[name] = z_context[name]
         self.records.append(record)
         self.gradient_driver = gradient_driver
         self.e_tot = energy

@@ -68,10 +68,13 @@ class DeePHFCalculator(_MolecularCalculator):
         force_mode="analytic",
         finite_difference_step_bohr=1.0e-4,
         root_overlap_tolerance=0.5,
+        warm_start_z=False,
         **kwargs,
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("DeePHFCalculator requires a GPUDeePHF method")
+        if not isinstance(warm_start_z, bool):
+            raise ValueError("warm_start_z must be a bool")
         super().__init__(**kwargs)
         self.method = method
         self.template_molecule = method.mol.copy()
@@ -82,8 +85,10 @@ class DeePHFCalculator(_MolecularCalculator):
             self.scanner = method.nuc_grad_method(
                 backend=backend,
                 retain_details=False,
-            ).as_scanner(root_overlap_tolerance=root_overlap_tolerance)
+            ).as_scanner(root_overlap_tolerance=root_overlap_tolerance, warm_start_z=warm_start_z)
         elif force_mode == "central_finite_difference":
+            if warm_start_z:
+                raise ValueError("warm_start_z requires analytic Z-vector forces")
             from .gpu_scanner import GPUDeePHFFiniteDifferenceScanner
 
             self.scanner = GPUDeePHFFiniteDifferenceScanner.from_method(
