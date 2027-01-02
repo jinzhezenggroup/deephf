@@ -160,3 +160,116 @@ def test_xc_controls_require_uks_zvector_and_boolean(name):
     method.reference_family = "rks"
     with pytest.raises(ValueError, match="UKS"):
         method._gradient_solver_options("zvector", {name: True})
+
+
+@pytest.mark.parametrize("hybrid,rsh,expected_calls,expected_val", [
+    (False, (0.0, 0.0, 0.0), [(True, False, None)], 11.0),
+    (True, (0.0, 0.25, 0.25), [(True, True, None)], 11.0 - 0.25 * 4.0),
+    (True, (0.3, 1.0, 0.2), [(True, True, None), (False, True, 0.3)], 11.0 - 0.2 * 4.0 - 0.8 * 5.0),
+    (True, (0.4, 1.0, 0.0), [(True, False, None), (False, True, 0.4)], 11.0 - 1.0 * 5.0),
+    (True, (0.3, 5e-11, 0.0), [(True, False, None), (False, True, 0.3)], 11.0 - 5e-11 * 5.0),
+    (True, (0.3, 1.0, 1.0), [(True, True, None)], 11.0 - 1.0 * 4.0),
+])
+def test_uks_xc_effective_potential_rsh_routing(hybrid, rsh, expected_calls, expected_val):
+    response = UKSXCResponse.__new__(UKSXCResponse)
+    response.hybrid = hybrid
+    response.rsh = rsh
+    response.apply = lambda dms: np.array([[1.0]])
+    calls = []
+
+    def get_jk_mo(mol, dms, mo_coeff, mo_occ, hermi=1, with_j=True, with_k=True, omega=None):
+        calls.append((with_j, with_k, omega))
+        j = np.array([[10.0]]) if with_j else None
+        k = (np.array([[5.0]]) if omega else np.array([[4.0]])) if with_k else None
+        return j, k
+
+    hessian = SimpleNamespace(get_jk_mo=get_jk_mo)
+    actual = response.effective_potential(hessian, None, None, None, None, hermi=1)
+    assert calls == expected_calls
+    np.testing.assert_allclose(actual, [[expected_val]], rtol=1e-15, atol=1e-15)
+
+
+def test_uks_xc_guards_cache_occ_memory_and_finally_cleanup(monkeypatch):
+    import sys
+
+    stream_ptr = [0]
+    pool_state = [0, 0]
+
+    class FakeCupy:
+        float64 = np.float64
+        cuda = SimpleNamespace(
+            get_current_stream=lambda: SimpleNamespace(ptr=stream_ptr[0]),
+            Stream=SimpleNamespace(null=SimpleNamespace(ptr=0)),
+        )
+        asarray = staticmethod(np.asarray)
+        ascontiguousarray = staticmethod(np.ascontiguousarray)
+        concatenate = staticmethod(np.concatenate)
+        get_default_memory_pool = staticmethod(
+            lambda: SimpleNamespace(get_limit=lambda: pool_state[0], used_bytes=lambda: pool_state[1])
+        )
+
+    FakeHess = type("Hessian", (), {})
+    FakeNumInt = type("NumInt", (), {})
+    avail_mem = [10**9]
+    monkeypatch.setitem(sys.modules, "cupy", FakeCupy)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.df.hessian", SimpleNamespace(uks=SimpleNamespace(Hessian=FakeHess)))
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.dft", SimpleNamespace(numint=SimpleNamespace(NumInt=FakeNumInt, num_devices=1)))
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.lib.cupy_helper", SimpleNamespace(get_avail_mem=lambda: avail_mem[0]))
+
+    def make_hessian(*, custom_ni=False, only_dfj=False):
+        ni_cls = type("SubNumInt", (FakeNumInt,), {}) if custom_ni else FakeNumInt
+        ni = ni_cls()
+        ni._xc_type = lambda xc: "GGA"
+        ni.gdftopt = SimpleNamespace(sort_orbitals=lambda x, axis=None: x)
+        ni.cache_xc_kernel = lambda *a: (None, None, np.ones((2, 4, 2, 4, 8)))
+        ni.rsh_and_hybrid_coeff = lambda xc, spin: (0.0, 0.0, 0.0)
+        ni.libxc = SimpleNamespace(is_hybrid_xc=lambda xc: False)
+        mf = SimpleNamespace(
+            _numint=ni, xc="pbe", mol=SimpleNamespace(spin=1), only_dfj=only_dfj,
+            do_nlc=lambda: False, cphf_grids=None,
+            grids=SimpleNamespace(size=8, coords=np.zeros((8, 3)), weights=np.ones(8)),
+            mo_coeff=np.eye(2)[None].repeat(2, axis=0),
+            mo_occ=np.array([[1.0, 0.0], [1.0, 0.0]]),
+        )
+        h = FakeHess()
+        h.base = mf
+        return h
+
+    with pytest.raises(DeePHFCapabilityError, match="single-GPU"):
+        UKSXCResponse(make_hessian(custom_ni=True), direct_xc=True, cache_occ=False)
+    with pytest.raises(DeePHFCapabilityError, match="single-GPU"):
+        UKSXCResponse(make_hessian(only_dfj=True), direct_xc=True, cache_occ=False)
+
+    avail_mem[0] = 1
+    with pytest.raises(DeePHFCapabilityError, match="occupied cache needs"):
+        UKSXCResponse(make_hessian(), direct_xc=False, cache_occ=True)
+
+    # Pool headroom tighter than get_avail_mem triggers the guard via used_bytes().
+    # 512-byte cache fits in 4096 // 4 = 1024 B at zero usage, but not at 2052 B used.
+    avail_mem[0] = 10**9
+    pool_state[:] = [4096, 0]
+    UKSXCResponse(make_hessian(), direct_xc=False, cache_occ=True)
+    pool_state[:] = [4096, 2052]
+    with pytest.raises(DeePHFCapabilityError, match="occupied cache needs"):
+        UKSXCResponse(make_hessian(), direct_xc=False, cache_occ=True)
+    pool_state[:] = [0, 0]
+
+    avail_mem[0] = 10**9
+    h = make_hessian()
+    resp = UKSXCResponse(h, direct_xc=False, cache_occ=True)
+    with pytest.raises(DeePHFCapabilityError, match="perturbation of shape"):
+        resp.apply(SimpleNamespace())
+    stream_ptr[0] = 7
+    with pytest.raises(DeePHFCapabilityError, match="default CUDA stream"):
+        resp.apply(SimpleNamespace(mo1=np.zeros((2, 1, 2, 1))))
+    stream_ptr[0] = 0
+
+    holder = []
+    with pytest.raises(RuntimeError, match="boom"):
+        with uks_xc_response(h, {"direct_xc": False, "cache_occ": True}):
+            owner = h.get_veff_resp_mo.func.__self__
+            owner.projections[0] = (np.zeros((4, 1, 8)), np.zeros((4, 1, 8)))
+            holder.append(owner)
+            raise RuntimeError("boom")
+    assert "get_veff_resp_mo" not in vars(h)
+    assert holder[0].projections == {} and holder[0].weighted_fxc is None

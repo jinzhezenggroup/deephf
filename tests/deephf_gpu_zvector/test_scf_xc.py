@@ -28,6 +28,189 @@ def test_scf_xc_requires_bool(value):
         gpu_df_ks.build_gpu_df_ks_reference(SimpleNamespace(spin=1), scf_xc=value)
 
 
+def test_workflow_build_gpu_df_ks_forwards_and_validates_scf_xc(monkeypatch):
+    from deepks.deephf import workflow
+
+    seen = {}
+
+    def fake_build(mol, **kwargs):
+        seen["mol"] = mol
+        seen.update(kwargs)
+        return "built"
+
+    mol = SimpleNamespace(spin=1)
+    monkeypatch.setattr(workflow, "build_gpu_df_ks_reference", fake_build)
+    assert workflow._build_gpu_df_ks(
+        mol, "uks", auxbasis=None, scf_args={"scf_xc": True}, dft_args=None,
+        dm0=None, initial_reference=None, verbose=0,
+    ) == "built"
+    assert seen["scf_xc"] is True and seen["unrestricted"] is True
+
+    with pytest.raises(ValueError, match="unsupported GPU DF-KS controls"):
+        workflow._build_gpu_df_ks(
+            mol, "uks", auxbasis=None, scf_args={"bogus": True}, dft_args=None,
+            dm0=None, initial_reference=None, verbose=0,
+        )
+
+    monkeypatch.setattr(workflow, "build_gpu_df_ks_reference", gpu_df_ks.build_gpu_df_ks_reference)
+    with pytest.raises(DeePHFCapabilityError, match="scf_xc requires a DF-UKS"):
+        workflow._build_gpu_df_ks(
+            SimpleNamespace(spin=0), "rks", auxbasis=None, scf_args={"scf_xc": True},
+            dft_args=None, dm0=None, initial_reference=None, verbose=0,
+        )
+    with pytest.raises(ValueError, match="scf_xc must be a bool"):
+        workflow._build_gpu_df_ks(
+            mol, "uks", auxbasis=None, scf_args={"scf_xc": 1}, dft_args=None,
+            dm0=None, initial_reference=None, verbose=0,
+        )
+
+
+def test_scf_xc_density_mo_occ_and_gdftopt_and_stream_guards(monkeypatch):
+    import sys
+
+    stream_ptr = [0]
+
+    class FakeArray(np.ndarray):
+        def get(self):
+            return np.asarray(self)
+
+    def wrap(x, dtype=None):
+        return np.asarray(x, dtype=dtype).view(FakeArray)
+
+    def fake_sqrt(x):
+        if not isinstance(x, FakeArray):
+            raise TypeError("expected device array")
+        assert x.dtype == np.float64
+        return wrap(np.sqrt(np.asarray(x)))
+
+    class FakeCupy:
+        float64 = np.float64
+        cuda = SimpleNamespace(
+            get_current_stream=lambda: SimpleNamespace(ptr=stream_ptr[0]),
+            Stream=SimpleNamespace(null=SimpleNamespace(ptr=0)),
+        )
+        asarray = staticmethod(wrap)
+        ascontiguousarray = staticmethod(lambda x: np.ascontiguousarray(x).view(FakeArray))
+        sqrt = staticmethod(fake_sqrt)
+        empty = staticmethod(lambda shape, **kw: np.empty(shape, **kw).view(FakeArray))
+        zeros = staticmethod(lambda shape, **kw: np.zeros(shape, **kw).view(FakeArray))
+        einsum = staticmethod(lambda *a, **kw: wrap(np.einsum(*a, **kw)))
+
+    eval_calls = []
+
+    class FakeNumInt:
+        num_devices = 1
+
+        @staticmethod
+        def take_last2d(arr, idx):
+            return arr[:, idx][:, :, idx]
+
+        @staticmethod
+        def eval_rho(mol, ao, dm, **kwargs):
+            eval_calls.append("dm")
+            return np.ones((4, ao.shape[-1]))
+
+        @staticmethod
+        def _eval_rho2(ao, c, xctype):
+            eval_calls.append(("mo", c.shape))
+            c0 = np.einsum("ig,io->og", ao[0], np.asarray(c))
+            out = np.zeros((4, ao.shape[-1]))
+            out[0] = np.einsum("og,og->g", c0, c0)
+            for k in range(1, 4):
+                ck = np.einsum("ig,io->og", ao[k], np.asarray(c))
+                out[k] = 2.0 * np.einsum("og,og->g", c0, ck)
+            return out
+
+        @staticmethod
+        def _scale_ao(ao, wv, out=None):
+            res = np.einsum("nig,ng->ig", ao, wv)
+            if out is not None:
+                out[...] = res
+                return out
+            return res
+
+        @staticmethod
+        def add_sparse(pot, block, idx):
+            for s in range(2):
+                pot[s][np.ix_(idx, idx)] += block[s]
+
+    monkeypatch.setitem(sys.modules, "cupy", FakeCupy)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.dft", SimpleNamespace(numint=FakeNumInt))
+
+    mol = SimpleNamespace(nao=2)
+    other_mol = SimpleNamespace(nao=2)
+    opt = SimpleNamespace(
+        mol=mol, _sorted_mol=mol,
+        sort_orbitals=lambda x, axis=None: x,
+        unsort_orbitals=lambda x, axis=None: x,
+    )
+    grids = SimpleNamespace(size=2, coords=np.zeros((2, 3)), weights=np.ones(2))
+
+    def block_loop(_mol, _grids, **kwargs):
+        yield np.ones((4, 2, 2)), np.array([0, 1]), grids.weights, None
+
+    ni = SimpleNamespace(
+        gdftopt=opt,
+        block_loop=block_loop,
+        _xc_type=lambda xc: "GGA",
+        eval_xc_eff=lambda *a, **kw: (np.ones(2), np.ones((2, 4, 2))),
+        build=lambda m, c: setattr(ni, "gdftopt", SimpleNamespace(
+            mol=m, _sorted_mol=m,
+            sort_orbitals=opt.sort_orbitals, unsort_orbitals=opt.unsort_orbitals,
+        )),
+    )
+
+    class Tagged(np.ndarray):
+        pass
+
+    # Tagged density with host NumPy non-unit mo_occ converts to device and scales correctly.
+    dm_tagged = np.eye(2)[None].repeat(2, axis=0).view(Tagged)
+    dm_tagged.mo_coeff = wrap(np.eye(2)[None].repeat(2, axis=0))
+    dm_tagged.mo_occ = np.array([[0.5, 0.0], [0.25, 0.0]])  # plain host ndarray
+    rho_scaled = np.asarray(gpu_uks_xc._scf_density(ni, grids, dm_tagged))
+    assert eval_calls == [("mo", (2, 1)), ("mo", (2, 1))]
+    np.testing.assert_allclose(rho_scaled[0, 0], 0.5, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(rho_scaled[1, 0], 0.25, rtol=1e-14, atol=1e-14)
+
+    # Boolean occupations are accepted and converted to float64.
+    eval_calls.clear()
+    dm_bool = np.eye(2)[None].repeat(2, axis=0).view(Tagged)
+    dm_bool.mo_coeff = wrap(np.eye(2)[None].repeat(2, axis=0))
+    dm_bool.mo_occ = np.array([[True, False], [False, True]])
+    rho_bool = np.asarray(gpu_uks_xc._scf_density(ni, grids, dm_bool))
+    assert eval_calls == [("mo", (2, 1)), ("mo", (2, 1))]
+    np.testing.assert_allclose(rho_bool[:, 0], 1.0, rtol=1e-14, atol=1e-14)
+
+    # Missing mo_occ falls back to AO density path instead of crashing.
+    eval_calls.clear()
+    dm_no_occ = np.eye(2)[None].repeat(2, axis=0).view(Tagged)
+    dm_no_occ.mo_coeff = wrap(np.eye(2)[None].repeat(2, axis=0))
+    gpu_uks_xc._scf_density(ni, grids, dm_no_occ)
+    assert eval_calls == ["dm", "dm"]
+
+    # Non-float64 mo_coeff or mismatched spin/orbital shapes are rejected.
+    for bad_coeff, bad_occ in (
+        (np.eye(2, dtype=np.float32)[None].repeat(2, axis=0), np.array([[1.0, 0.0], [1.0, 0.0]])),
+        (np.eye(2)[None].repeat(2, axis=0), np.array([[1.0, 0.0]])),
+        (np.eye(2)[None].repeat(2, axis=0), np.array([[1.0], [1.0]])),
+    ):
+        dm_bad = np.eye(2)[None].repeat(2, axis=0).view(Tagged)
+        dm_bad.mo_coeff = wrap(bad_coeff)
+        dm_bad.mo_occ = bad_occ
+        with pytest.raises(DeePHFCapabilityError, match="float64 UKS MO factors"):
+            gpu_uks_xc._scf_density(ni, grids, dm_bad)
+
+    # Stale gdftopt for another molecule is rebuilt.
+    ni.gdftopt = SimpleNamespace(mol=other_mol, _sorted_mol=other_mol)
+    gpu_uks_xc.scf_nr_uks(ni, mol, grids, "pbe", np.eye(2)[None].repeat(2, axis=0))
+    assert ni.gdftopt.mol is mol
+
+    # Non-default stream inside scf_nr_uks is rejected.
+    stream_ptr[0] = 123
+    with pytest.raises(DeePHFCapabilityError, match="default CUDA stream"):
+        gpu_uks_xc.scf_nr_uks(ni, mol, grids, "pbe", np.eye(2)[None].repeat(2, axis=0))
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_scf_xc_uses_native_stationarity_and_matches_both_density_paths(monkeypatch):

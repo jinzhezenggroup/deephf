@@ -5,6 +5,21 @@ from contextlib import contextmanager
 from .capabilities import DeePHFCapabilityError
 
 
+def _allocatable_gpu_mem() -> int:
+    """Return the lesser of free device memory and remaining CuPy pool headroom."""
+    import cupy as cp
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+
+    avail = int(get_avail_mem())
+    get_pool = getattr(cp, "get_default_memory_pool", None)
+    if callable(get_pool):
+        pool = get_pool()
+        limit = int(pool.get_limit())
+        if limit > 0:
+            avail = min(avail, max(0, limit - int(pool.used_bytes())))
+    return avail
+
+
 def _vo_factors(fitting, orbitals, omega, exchange, features, k_diag):
     """Accumulate one exchange range and, for the full range, store B[ai,L].
 
@@ -55,7 +70,6 @@ def _df_preconditioner(hessian, diagonal):
     from cupyx.scipy.linalg import solve_triangular
     from gpu4pyscf.__config__ import num_devices
     from gpu4pyscf.df.hessian import uks
-    from gpu4pyscf.lib.cupy_helper import get_avail_mem
 
     mf = hessian.base
     if (type(hessian) is not uks.Hessian or num_devices != 1 or mf.mo_coeff.dtype != cp.float64
@@ -69,7 +83,7 @@ def _df_preconditioner(hessian, diagonal):
         df.build()
     rank = df._cderi[0].shape[0]
     size = diagonal.itemsize * rank * (diagonal.size + 2 * rank)
-    if not rank or size > get_avail_mem() // 4:
+    if not rank or size > _allocatable_gpu_mem() // 4:
         raise DeePHFCapabilityError(
             f"DF preconditioner needs {size} bytes at rank {rank}. Disable df_precond."
         )
@@ -123,26 +137,35 @@ class UKSJKResponse:
         self.occupied = None
         self.blocks = {}
 
-    def _range_blocks(self, df, omega, occupied, with_k):
-        """Fix block boundaries once per range. Use the actual retained DF rank."""
-        from gpu4pyscf.lib.cupy_helper import get_avail_mem
+    def _range_width(self, df, omega, occupied, with_k):
+        """Validate cache memory and choose a block width for one Coulomb range."""
+        if df._cderi is None:
+            df.build(omega=omega)
+        rank = df._cderi[0].shape[0]
+        spins, nao, width = occupied.shape
+        size = occupied.itemsize * rank * spins * width * (nao + (width if with_k else 0))
+        # Keep room for the other range, the transient AO block and the
+        # response workspaces. Never silently change the fitting threshold.
+        if size > _allocatable_gpu_mem() // 4:
+            raise DeePHFCapabilityError(
+                f"DF occupied cache needs {size} bytes for omega={omega}. "
+                "Disable cache_jk to use the streaming GPU4PySCF response."
+            )
+        return df.get_blksize(mem_fraction=0.2)
 
-        key = (omega, with_k)
-        if key not in self.blocks:
-            if df._cderi is None:
-                df.build(omega=omega)
-            rank = df._cderi[0].shape[0]
-            spins, nao, width = occupied.shape
-            size = occupied.itemsize * rank * spins * width * (nao + (width if with_k else 0))
-            # Keep room for the other range, the transient AO block and the
-            # response workspaces. Never silently change the fitting threshold.
-            if size > get_avail_mem() // 4:
-                raise DeePHFCapabilityError(
-                    f"DF occupied cache needs {size} bytes for omega={omega}. "
-                    "Disable cache_jk to use the streaming GPU4PySCF response."
-                )
-            self.blocks[key] = (df.get_blksize(mem_fraction=0.2), [])
-        return self.blocks[key]
+    @staticmethod
+    def _accumulate_k(b, bo, oo, occupied, trial, j, k):
+        import cupy as cp
+        from gpu4pyscf.lib.cupy_helper import contract
+
+        bx = contract("Lpq,sqi->spiL", b, trial)
+        ox = contract("spiL,spj->sjiL", bx, occupied)
+        # Both halves of K[X O.T + O X.T] O are required.
+        contract("spiL,sjiL->spj", bx, oo, beta=1, out=k)
+        contract("spiL,sjiL->spj", bo, ox, beta=1, out=k)
+        if j is not None:
+            charge = cp.einsum("siiL->L", ox)
+            contract("spiL,L->spi", bo, charge, beta=1, out=j)
 
     def apply(self, mol, dms, mo_coeff, mo_occ, hermi=1, with_j=True, with_k=True, omega=None):
         """Project the symmetric trial density response onto all MO-by-occupied rows."""
@@ -163,25 +186,26 @@ class UKSJKResponse:
         j = cp.zeros_like(occupied) if with_j else None
         k = cp.zeros_like(occupied) if with_k else None
         with self.fitting.range_coulomb(omega) as df:
-            width, blocks = self._range_blocks(df, omega, occupied, with_k)
-            if with_k or not blocks:
-                for i, (b, _) in enumerate(df.loop(blksize=width)):
-                    if i == len(blocks):
-                        # df.loop reuses b's buffer. Only retain independent
-                        # contractions, never views of the decompressed AO tensor.
-                        bo = contract("Lpq,sqj->spjL", b, occupied)
-                        oo = contract("spjL,spi->sijL", bo, occupied) if with_k else None
-                        blocks.append((bo, oo))
+            key = (omega, with_k)
+            cached = self.blocks.get(key)
+            if cached is None:
+                width = self._range_width(df, omega, occupied, with_k)
+                built = []
+                for b, _ in df.loop(blksize=width):
+                    # df.loop reuses b's buffer. Only retain independent
+                    # contractions, never views of the decompressed AO tensor.
+                    bo = contract("Lpq,sqj->spjL", b, occupied)
+                    oo = contract("spjL,spi->sijL", bo, occupied) if with_k else None
+                    built.append((bo, oo))
                     if with_k:
-                        bo, oo = blocks[i]
-                        bx = contract("Lpq,sqi->spiL", b, trial[:, 0])
-                        ox = contract("spiL,spj->sjiL", bx, occupied)
-                        # Both halves of K[X O.T + O X.T] O are required.
-                        contract("spiL,sjiL->spj", bx, oo, beta=1, out=k)
-                        contract("spiL,sjiL->spj", bo, ox, beta=1, out=k)
-                        if with_j:
-                            charge = cp.einsum("siiL->L", ox)
-                            contract("spiL,L->spi", bo, charge, beta=1, out=j)
+                        self._accumulate_k(b, bo, oo, occupied, trial[:, 0], j, k)
+                self.blocks[key] = (width, built)
+                blocks = built
+            else:
+                width, blocks = cached
+                if with_k:
+                    for (b, _), (bo, oo) in zip(df.loop(blksize=width), blocks, strict=True):
+                        self._accumulate_k(b, bo, oo, occupied, trial[:, 0], j, k)
             if with_j and not with_k:
                 # Pure GGAs need only O.T B X's spin-summed trace.
                 for bo, _ in blocks:

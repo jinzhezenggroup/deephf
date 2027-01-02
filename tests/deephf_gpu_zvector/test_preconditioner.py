@@ -58,6 +58,33 @@ def test_df_preconditioner_controls_are_opt_in():
         method._gradient_solver_options("zvector", {})
 
 
+def test_df_preconditioner_is_skipped_on_zero_rhs(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from deepks.deephf import gpu_df_ks
+
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    build_precond = Mock(side_effect=AssertionError("should skip preconditioner on zero RHS"))
+    monkeypatch.setattr(gpu_df_ks, "_df_preconditioner", build_precond)
+    mol = SimpleNamespace(natm=1)
+    ref = SimpleNamespace(
+        mol=mol, mo_coeff=np.eye(2)[None].repeat(2, axis=0),
+        mo_occ=np.array([[1., 0.], [1., 0.]]),
+        mo_energy=np.array([[-1., 1.], [-1., 1.]]),
+    )
+    h1 = (np.zeros((1, 3, 2, 1)), np.zeros((1, 3, 2, 1)))
+    hessian = SimpleNamespace(base=ref, gen_vind=lambda *_: np.zeros_like, make_h1=lambda *_: h1)
+    grad, matvecs = gpu_df_ks.solve_gpu_zvector_response(
+        ref, np.zeros((2, 2, 2)), {"df_precond": True, "direct_h1": False},
+        restricted=False, prepare_hessian=lambda: hessian,
+        overlap_derivative=lambda *_: h1,
+    )
+    assert matvecs == 0
+    np.testing.assert_array_equal(grad, np.zeros((1, 3)))
+    build_precond.assert_not_called()
+
+
 @pytest.mark.gpu
 def test_df_preconditioner_against_native_vo_columns(monkeypatch):
     """Compare the Woodbury action to a dense solve built with native J/K calls."""

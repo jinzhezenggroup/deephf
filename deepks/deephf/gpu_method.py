@@ -64,19 +64,10 @@ GPU_REFERENCE_TYPES = {
 }
 RESTRICTED_FAMILIES = frozenset(("rhf", "rks"))
 DFT_FAMILIES = frozenset(("rks", "uks"))
-SUPPORTED_RESPONSE_OPTIONS = frozenset(
-    (
-        "cphf_tolerance",
-        "residual_tolerance",
-        "invariant_tolerance",
-        "orbital_gap_tolerance",
-        "max_cycle",
-        "max_refinement_cycles",
-        "level_shift",
-        "coordinate_block_size",
-        "direct_h1",
-    )
-)
+SUPPORTED_RESPONSE_OPTIONS = frozenset((
+    "cphf_tolerance", "residual_tolerance", "invariant_tolerance", "orbital_gap_tolerance",
+    "max_cycle", "max_refinement_cycles", "level_shift", "coordinate_block_size", "direct_h1",
+))
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
     ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
      "cphf_grid", "response_grid", "direct_h1", "direct_xc", "cache_occ", "cache_jk", "direct_jk",
@@ -829,6 +820,8 @@ class GPUDeePHF:
                     )
                 total = native + cupy_from_torch(explicit) + response
             else:
+                if z_context is not None:
+                    z_context["z_start"] = "skipped"
                 total = native
             if (
                 total.shape != (self.mol.natm, 3)
@@ -902,10 +895,11 @@ class GPUDeePHF:
         H1 and vind. An explicit cphf_grid overrides it for vind alone.
         Each accepts a grid level (0–9), a (radial, angular) point-count tuple,
         or None for the primary SCF grid.
-        Single-GPU DF-UKS GGA Z-vectors can opt into direct XC action on
-        occupied orbitals (direct_xc) and solve-local grid projections
-        (cache_occ). df_precond enables a DF-based right preconditioner
-        while retaining the original gap-scaled residual. All default to False.
+        Single-GPU real FP64 DF-UKS Z-vectors can opt into GGA-only (non-NLC)
+        direct XC action (direct_xc) and occupied grid caching (cache_occ),
+        cached DF J/K factors (cache_jk), direct_h1 bilinear J/K nuclear
+        contractions (direct_jk), and a DF right preconditioner (df_precond)
+        retaining the original gap-scaled residual. All default to False.
         """
         if backend not in ("direct", "zvector"):
             raise DeePHFCapabilityError(
@@ -986,13 +980,7 @@ class GPUDeePHFGradients:
 
 
 __all__ = [
-    "GPUDeePHF",
-    "GPUDeePHFGradients",
-    "GPURKSDeePHF",
-    "GPUUHFDeePHF",
-    "GPUUKSDeePHF",
-    "GPU_METHOD_CLASSES",
-    "build_gpu_df_ks_reference",
-    "gpu_reference_family",
-    "is_gpu_reference",
+    "GPUDeePHF", "GPUDeePHFGradients", "GPURKSDeePHF", "GPUUHFDeePHF",
+    "GPUUKSDeePHF", "GPU_METHOD_CLASSES", "build_gpu_df_ks_reference",
+    "gpu_reference_family", "is_gpu_reference",
 ]

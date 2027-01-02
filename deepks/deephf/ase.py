@@ -73,6 +73,8 @@ class DeePHFCalculator(_MolecularCalculator):
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("DeePHFCalculator requires a GPUDeePHF method")
+        if not isinstance(warm_start_z, bool):
+            raise ValueError("warm_start_z must be a bool")
         super().__init__(**kwargs)
         self.method = method
         self.template_molecule = method.mol.copy()

@@ -44,12 +44,21 @@ def _scf_density(ni, grids, dms):
     opt = ni.gdftopt
     mol = opt._sorted_mol
     coeff = getattr(dms, "mo_coeff", None)
-    if coeff is None:
+    mo_occ = getattr(dms, "mo_occ", None)
+    use_mo = coeff is not None and mo_occ is not None
+    if not use_mo:
         density = cp.ascontiguousarray(opt.sort_orbitals(cp.asarray(dms), axis=[1, 2]))
     else:
+        coeff = cp.asarray(coeff)
+        mo_occ = cp.asarray(mo_occ)
+        if (coeff.ndim != 3 or mo_occ.ndim != 2 or coeff.shape[:2] != (2, mol.nao)
+                or mo_occ.shape != (2, coeff.shape[2]) or coeff.dtype != cp.float64
+                or mo_occ.dtype.kind not in "biuf"):
+            raise DeePHFCapabilityError("scf_xc requires real float64 UKS MO factors")
+        mo_occ = cp.asarray(mo_occ, dtype=cp.float64)
         coeff = opt.sort_orbitals(coeff, axis=[1])
         occupied = [cp.ascontiguousarray(c[:, o > 0]) * cp.sqrt(o[o > 0])
-                    for c, o in zip(coeff, dms.mo_occ)]
+                    for c, o in zip(coeff, mo_occ, strict=True)]
     rho = cp.empty((2, 4, grids.size))
     start = 0
     for ao, idx, weights, _ in ni.block_loop(
@@ -58,7 +67,7 @@ def _scf_density(ni, grids, dms):
         stop = start + weights.size
         if not idx.size:
             rho[:, :, start:stop] = 0
-        elif coeff is None:
+        elif not use_mo:
             for spin, dm in enumerate(numint.take_last2d(density, idx)):
                 rho[spin, :, start:stop] = numint.eval_rho(mol, ao, dm, xctype="GGA", hermi=1)
         else:
@@ -81,13 +90,15 @@ def scf_nr_uks(ni, mol, grids, xc_code, dms, relativity=0, hermi=1,
     import cupy as cp
     from gpu4pyscf.dft import numint
 
+    _require_xc_stream()
     if (hermi != 1 or relativity != 0 or ni._xc_type(xc_code) != "GGA"
             or numint.num_devices != 1 or getattr(dms, "shape", None) != (2, mol.nao, mol.nao)
             or dms.dtype != cp.float64):
         raise DeePHFCapabilityError("scf_xc requires one real float64 UKS GGA density on one GPU")
-    if ni.gdftopt is None:
+    opt = getattr(ni, "gdftopt", None)
+    if opt is None or (mol is not opt.mol and mol is not opt._sorted_mol):
         ni.build(mol, grids.coords)
-    opt = ni.gdftopt
+        opt = ni.gdftopt
     rho = _scf_density(ni, grids, dms)
     weights = cp.asarray(grids.weights)
     nelec = rho[:, 0].dot(weights).get()
@@ -173,9 +184,9 @@ def _gga_kernel():
     return cp.RawKernel(r"""
     extern "C" __global__ void gga_response(
         const double *rho, const double *fxc, double *w,
-        long long start, int n, long long grids)
+        long long start, long long n, long long grids)
     {
-        int g = blockIdx.x * blockDim.x + threadIdx.x;
+        long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
         if (g >= n) return;
         double r[8];
         #pragma unroll
@@ -210,7 +221,7 @@ def _gga_weights(rho, weighted_fxc, start):
         raise DeePHFCapabilityError("invalid packed UKS GGA response block")
     weights = cp.empty_like(rho)
     _gga_kernel()(((n + 63) // 64,), (64,),
-                  (rho, weighted_fxc, weights, cp.int64(start), cp.int32(n), cp.int64(grids)))
+                  (rho, weighted_fxc, weights, cp.int64(start), cp.int64(n), cp.int64(grids)))
     return weights
 
 
@@ -224,9 +235,10 @@ class UKSXCResponse:
 
         _require_xc_stream()
         mf = hessian.base
-        if (type(hessian) is not uks.Hessian or numint.num_devices != 1
-                or mf.do_nlc() or mf._numint._xc_type(mf.xc) != "GGA"
-                or mf.mo_coeff.dtype != cp.float64):
+        if (type(hessian) is not uks.Hessian or type(mf._numint) is not numint.NumInt
+                or numint.num_devices != 1 or mf.do_nlc()
+                or mf._numint._xc_type(mf.xc) != "GGA"
+                or mf.mo_coeff.dtype != cp.float64 or getattr(mf, "only_dfj", False)):
             raise DeePHFCapabilityError(
                 "direct_xc and cache_occ require single-GPU, real float64 "
                 "DF-UKS GGA without nonlocal correlation"
@@ -248,6 +260,14 @@ class UKSXCResponse:
         alpha, beta = (c[:, o > 0] for c, o in zip(self.coeff, mf.mo_occ))
         self.nalpha, self.nbeta = alpha.shape[1], beta.shape[1]
         self.occ = cp.concatenate((alpha, beta), axis=1)
+        if cache_occ:
+            from .gpu_uks_jk import _allocatable_gpu_mem
+
+            size = 4 * self.occ.itemsize * self.weighted_fxc.shape[-1] * self.occ.shape[1]
+            if size > _allocatable_gpu_mem() // 4:
+                raise DeePHFCapabilityError(
+                    f"UKS XC occupied cache needs {size} bytes. Disable cache_occ."
+                )
         self.rsh = self.ni.rsh_and_hybrid_coeff(mf.xc, mf.mol.spin)
         self.hybrid = self.ni.libxc.is_hybrid_xc(mf.xc)
 
@@ -266,14 +286,16 @@ class UKSXCResponse:
         import cupy as cp
         from gpu4pyscf.dft import numint
 
+        _require_xc_stream()
         # The native GGA contraction reads delta using the occupied block's
         # dimensions. Reject short spin buffers before any raw pointer calls.
+        mo1 = getattr(dms, "mo1", None)
         shape = (2, 1, self.coeff.shape[1], self.nalpha)
-        if dms.mo1.shape != shape or dms.mo1.dtype != cp.float64:
+        if mo1 is None or getattr(mo1, "shape", None) != shape or mo1.dtype != cp.float64:
             raise DeePHFCapabilityError(f"UKS XC response expects a float64 perturbation of shape {shape}")
         # gen_vind pads beta to the alpha occupation count. Only the actual
         # occupied columns participate, even if the padding is nonzero.
-        trial = self.opt.sort_orbitals(dms.mo1[:, 0], axis=[1])
+        trial = self.opt.sort_orbitals(mo1[:, 0], axis=[1])
         packed = cp.concatenate((trial[0, :, :self.nalpha], trial[1, :, :self.nbeta]), axis=1)
         nao, nocc = self.occ.shape
         result = cp.zeros((nao, nocc) if self.direct else (2, nao, nao))
@@ -328,14 +350,17 @@ class UKSXCResponse:
             raise DeePHFCapabilityError("UKS XC response requires symmetric densities")
         value = self.apply(dms)
         args = mol, dms, mo_coeff, mo_occ
-        j, k = hessian.get_jk_mo(*args, hermi=1, with_k=self.hybrid)
+        omega, alpha, hyb = self.rsh
+        need_k = bool(self.hybrid and hyb != 0)
+        j, k = hessian.get_jk_mo(*args, hermi=1, with_k=need_k)
         if self.hybrid:
-            omega, alpha, hyb = self.rsh
-            k *= hyb
-            if omega > 1e-10:
+            exchange = hyb * k if need_k else None
+            if omega > 1e-10 and alpha != hyb:
                 _, long_range = hessian.get_jk_mo(*args, hermi=1, with_j=False, omega=omega)
-                k += (alpha - hyb) * long_range
-            j -= k
+                lr_term = (alpha - hyb) * long_range
+                exchange = lr_term if exchange is None else exchange + lr_term
+            if exchange is not None:
+                j = j - exchange
         return value + j
 
 
@@ -359,3 +384,6 @@ def uks_xc_response(hessian, options):
             del hessian.get_veff_resp_mo
         else:
             hessian.get_veff_resp_mo = previous
+        if response.projections is not None:
+            response.projections.clear()
+        response.weighted_fxc = None

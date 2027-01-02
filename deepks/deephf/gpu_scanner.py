@@ -296,12 +296,12 @@ class GPUDeePHFGradientScanner:
         candidate_occupied,
         state_fingerprint,
     ) -> None:
+        density = reference.make_rdm1().copy()
+        occupied = tuple(value.copy() for value in candidate_occupied)
         self._anchor_reference = reference
-        self._anchor_density = reference.make_rdm1().copy()
+        self._anchor_density = density
         self._anchor_occupations = occupations
-        self._anchor_occupied = tuple(
-            value.copy() for value in candidate_occupied
-        )
+        self._anchor_occupied = occupied
         self._anchor_state_fingerprint = state_fingerprint
         self._initial_method = None
         self.mol = reference.mol

@@ -774,6 +774,45 @@ def _project_zvector(transitions, cross, coeffs, occ_idx, vir_idx, xp):
     ])
 
 
+def _contract_zvector_gradient(
+    reference, hessian, coefficient, occupation, coeffs, occ_idx, vir_idx, energies,
+    pots, z_blocks, pi_oo_list, nmo, nocc, weight, *, restricted, direct_h1, direct_jk,
+    overlap_derivative, cupy,
+):
+    """Combine H1 and overlap derivatives with the converged Z-vector blocks."""
+    if direct_h1:
+        grad_resp = -_direct_h1_zvector_contraction(
+            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks,
+            restricted=restricted, direct_jk=direct_jk,
+        )
+        shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
+    else:
+        h1mo = hessian.make_h1(coefficient, occupation)
+        h1s = (h1mo,) if restricted else h1mo
+        shapes = tuple(block.shape for block in h1s)
+        grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
+    s1s = (
+        (overlap_derivative(coefficient, occupation, shapes[0]),)
+        if restricted else overlap_derivative(coefficient, occupation, shapes)
+    )
+    for s, z_s in enumerate(z_blocks):
+        c_occ = coeffs[s][:, occ_idx[s]]
+        e_occ = energies[s][occ_idx[s]]
+        s1_vo = s1s[s][:, :, vir_idx[s], :]
+        s1_oo = s1s[s][:, :, occ_idx[s], :]
+        # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
+        vo_term = s1_vo * e_occ
+        if not direct_h1:
+            vo_term = vo_term - h1s[s][:, :, vir_idx[s], :]
+        grad_resp += cupy.einsum("ai,bxai->bx", z_s, vo_term)
+        # 2) OO Pulay and induced-potential response. The 0.5 factor matches
+        # the PySCF/GPU4PySCF vind convention for the S1_oo term.
+        oo_v = c_occ.T @ pots[s] @ c_occ
+        grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
+        grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
+    return grad_resp
+
+
 def solve_gpu_zvector_response(
     reference, potentials_cp, options, *, restricted: bool, prepare_hessian, overlap_derivative,
     z_context=None,
@@ -805,10 +844,13 @@ def solve_gpu_zvector_response(
     mo_energy = reference.mo_energy
     hessian = prepare_hessian()
     direct_h1 = _use_direct_h1(reference, hessian, options)
-    if options.get("direct_jk") and (restricted or not direct_h1 or not hasattr(reference, "xc")):
-        raise DeePHFCapabilityError("direct_jk requires a GPU DF-UKS direct_h1 calculation")
-    if options.get("direct_jk") and coefficient.dtype != cupy.float64:
-        raise DeePHFCapabilityError("direct_jk requires real float64 reference orbitals")
+    if options.get("direct_jk"):
+        from gpu4pyscf.__config__ import num_devices
+
+        if restricted or not direct_h1 or not hasattr(reference, "xc") or num_devices != 1:
+            raise DeePHFCapabilityError("direct_jk requires a single-GPU DF-UKS direct_h1 calculation")
+        if coefficient.dtype != cupy.float64:
+            raise DeePHFCapabilityError("direct_jk requires real float64 reference orbitals")
     vind = hessian.gen_vind(coefficient, occupation)
 
     weight = 2.0 if restricted else 1.0
@@ -897,7 +939,7 @@ def solve_gpu_zvector_response(
             )
     jk_context = uks_jk_response(hessian) if options.get("cache_jk") else nullcontext()
     with xc_context, jk_context:
-        if options.get("df_precond"):
+        if options.get("df_precond") and bool(cupy.any(rhs_z)):
             guess["right"] = _df_preconditioner(hessian, diag_safe)
         z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
             _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
@@ -939,37 +981,10 @@ def solve_gpu_zvector_response(
             c[:, v] @ z @ c[:, o].T
             for c, o, v, z in zip(coeffs, occ_idx, vir_idx, z_blocks, strict=True)
         )
-    if direct_h1:
-        grad_resp = -_direct_h1_zvector_contraction(
-            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted,
-            direct_jk=options.get("direct_jk", False),
-        )
-        shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
-    else:
-        h1mo = hessian.make_h1(coefficient, occupation)
-        h1s = (h1mo,) if restricted else h1mo
-        shapes = tuple(block.shape for block in h1s)
-        grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
-    if restricted:
-        s1s = (overlap_derivative(coefficient, occupation, shapes[0]),)
-    else:
-        s1s = overlap_derivative(coefficient, occupation, shapes)
-
-    for s, z_s in enumerate(z_blocks):
-        c_occ = coeffs[s][:, occ_idx[s]]
-        e_occ = energies[s][occ_idx[s]]
-        s1_vo = s1s[s][:, :, vir_idx[s], :]
-        s1_oo = s1s[s][:, :, occ_idx[s], :]
-
-        # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
-        vo_term = s1_vo * e_occ
-        if not direct_h1:
-            vo_term = vo_term - h1s[s][:, :, vir_idx[s], :]
-        grad_resp += cupy.einsum("ai,bxai->bx", z_s, vo_term)
-        # 2) OO Pulay and induced-potential response. The 0.5 factor matches
-        # the PySCF/GPU4PySCF vind convention for the S1_oo term.
-        oo_v = c_occ.T @ pots[s] @ c_occ
-        grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
-        grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
-
+    grad_resp = _contract_zvector_gradient(
+        reference, hessian, coefficient, occupation, coeffs, occ_idx, vir_idx, energies,
+        pots, z_blocks, pi_oo_list, nmo, nocc, weight, restricted=restricted,
+        direct_h1=direct_h1, direct_jk=options.get("direct_jk", False),
+        overlap_derivative=overlap_derivative, cupy=cupy,
+    )
     return grad_resp, int(matvecs)

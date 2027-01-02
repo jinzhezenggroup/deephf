@@ -35,6 +35,148 @@ def test_direct_jk_requires_direct_h1_after_merging_options():
         method._gradient_solver_options("zvector", {"direct_h1": False})
 
 
+def test_direct_jk_rejects_multi_gpu_before_gmres(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    df_cls = type("DF", (), {"__module__": "gpu4pyscf.df.df"})
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.__config__", SimpleNamespace(num_devices=2))
+    mol = SimpleNamespace(natm=1)
+    ref = SimpleNamespace(
+        mol=mol, xc="wb97x", with_df=df_cls(),
+        mo_coeff=np.eye(2)[None].repeat(2, axis=0),
+        mo_occ=np.array([[1., 0.], [1., 0.]]),
+        mo_energy=np.array([[-1., 1.], [-1., 1.]]),
+    )
+    hessian = SimpleNamespace(base=ref, gen_vind=Mock())
+    with pytest.raises(DeePHFCapabilityError, match="single-GPU"):
+        gpu_df_ks.solve_gpu_zvector_response(
+            ref, np.zeros((2, 2, 2)), {"direct_jk": True, "direct_h1": True},
+            restricted=False, prepare_hessian=lambda: hessian, overlap_derivative=None,
+        )
+    hessian.gen_vind.assert_not_called()
+
+
+def test_cache_jk_pure_gga_reuse_atomic_retry_and_memory_guard(monkeypatch):
+    import sys
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from deepks.deephf.gpu_uks_jk import UKSJKResponse
+
+    def contract(expr, a, b, beta=0, out=None):
+        val = np.einsum(expr, a, b)
+        if out is not None:
+            if beta:
+                out[...] = beta * out + val
+            else:
+                out[...] = val
+            return out
+        return val
+
+    avail_mem = [10**9]
+    pool_state = [0, 0]
+    fake_cp = SimpleNamespace(
+        float64=np.float64,
+        zeros_like=np.zeros_like,
+        concatenate=np.concatenate,
+        einsum=np.einsum,
+        get_default_memory_pool=lambda: SimpleNamespace(
+            get_limit=lambda: pool_state[0], used_bytes=lambda: pool_state[1]
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.__config__", SimpleNamespace(num_devices=1))
+    monkeypatch.setitem(
+        sys.modules, "gpu4pyscf.lib.cupy_helper",
+        SimpleNamespace(contract=contract, get_avail_mem=lambda: avail_mem[0]),
+    )
+    FakeHess = type("Hessian", (), {})
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.df.hessian", SimpleNamespace(uks=SimpleNamespace(Hessian=FakeHess)))
+
+    rng = np.random.default_rng(719)
+    nao, naux = 4, 6
+    raw = rng.normal(size=(naux, nao, nao))
+    b_full = 0.5 * (raw + raw.swapaxes(1, 2))
+    mo_coeff = np.stack([np.linalg.qr(rng.normal(size=(nao, nao)))[0] for _ in range(2)])
+    occ_a = mo_coeff[0, :, :2]
+    occ_b = np.pad(mo_coeff[1, :, :1], ((0, 0), (0, 1)))
+    occupied = np.stack([occ_a, occ_b], axis=0)
+    trial = rng.normal(size=(2, 1, nao, 2))
+    trial[1, 0, :, 1] = 0.0
+
+    mol = SimpleNamespace(nao=nao, nelec=(2, 1))
+    fail_second_block = [True]
+    loop_calls = [0]
+
+    class FakeDF:
+        def __init__(self):
+            self.mol = mol
+            self._cderi = {0: np.zeros((naux, nao * (nao + 1) // 2))}
+
+        def get_blksize(self, mem_fraction=0.2):
+            return 3
+
+        @contextmanager
+        def range_coulomb(self, omega):
+            yield self
+
+        def loop(self, blksize=None):
+            loop_calls[0] += 1
+            for start in range(0, naux, blksize):
+                if fail_second_block[0] and start > 0:
+                    raise RuntimeError("transient OOM")
+                yield b_full[start:start + blksize], None
+
+    mf = SimpleNamespace(mol=mol, mo_coeff=mo_coeff, with_df=FakeDF())
+    hessian = FakeHess()
+    hessian.base = mf
+    response = UKSJKResponse(hessian)
+    dms = SimpleNamespace(mo1=trial, occ_coeff=occupied)
+
+    # Mid-loop error must not commit partial blocks.
+    with pytest.raises(RuntimeError, match="transient OOM"):
+        response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+    assert response.blocks == {}
+
+    # Retry succeeds and populates the full pure-GGA cache.
+    fail_second_block[0] = False
+    vj1, vk1 = response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+    assert vk1 is None and loop_calls[0] == 2
+    assert (None, False) in response.blocks
+
+    # Second call reuses cached bo without invoking df.loop again.
+    vj2, vk2 = response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+    assert vk2 is None and loop_calls[0] == 2
+    np.testing.assert_allclose(vj1, vj2, rtol=1e-14, atol=1e-14)
+
+    # Compare against explicit AO Coulomb response.
+    dm1 = np.einsum("spi,sqi->spq", trial[:, 0], occupied)
+    dm1 = dm1 + dm1.swapaxes(1, 2)
+    j_ao = np.einsum("Lpq,Lrs,rs->pq", b_full, b_full, dm1.sum(axis=0))
+    expected = np.concatenate([
+        (mo_coeff[0].T @ j_ao @ mo_coeff[0, :, :2]).ravel(),
+        (mo_coeff[1].T @ j_ao @ mo_coeff[1, :, :1]).ravel(),
+    ])[None, :]
+    np.testing.assert_allclose(vj1, expected, rtol=1e-12, atol=1e-12)
+
+    # Memory guard rejects oversized cache cleanly (device free or pool headroom).
+    response.blocks.clear()
+    avail_mem[0] = 1
+    with pytest.raises(DeePHFCapabilityError, match="bytes"):
+        response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+    avail_mem[0] = 10**9
+    # 768-byte cache fits within 4096 // 4 = 1024 B when pool usage is zero,
+    # but exceeds (4096 - 2048) // 4 = 512 B once usage reduces headroom.
+    pool_state[:] = [4096, 0]
+    response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+    response.blocks.clear()
+    pool_state[:] = [4096, 2048]
+    with pytest.raises(DeePHFCapabilityError, match="bytes"):
+        response.apply(mol, dms, mo_coeff, None, with_j=True, with_k=False)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_uks_jk_response_and_gradients_on_same_doublet(monkeypatch):

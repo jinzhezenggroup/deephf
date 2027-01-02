@@ -132,6 +132,105 @@ def test_bad_start_shape_fails_before_operator_call():
     mv.assert_not_called()
 
 
+@pytest.mark.parametrize("force_mode", ["analytic", "central_finite_difference"])
+@pytest.mark.parametrize("bad", [0, 1, None, "", np.bool_(False)])
+def test_ase_calculator_validates_warm_start_z_bool(force_mode, bad):
+    from deepks.deephf.ase import DeePHFCalculator
+    from deepks.deephf.gpu_method import GPUDeePHF
+
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    with pytest.raises(ValueError, match="warm_start_z must be a bool"):
+        DeePHFCalculator(method, backend="zvector", force_mode=force_mode, warm_start_z=bad)
+
+
+def test_ase_calculator_warm_start_z_routing(monkeypatch):
+    from types import SimpleNamespace
+    from deepks.deephf.ase import DeePHFCalculator
+    from deepks.deephf.gpu_method import GPUDeePHF
+
+    mol = SimpleNamespace(copy=lambda: mol, atom_charges=lambda: np.array([1, 1]))
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    method.reference = SimpleNamespace(mol=mol)
+    captured = {}
+
+    class DummyDriver:
+        def as_scanner(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(kwargs=kwargs)
+
+    method.nuc_grad_method = lambda **kwargs: (captured.setdefault("grad", kwargs), DummyDriver())[1]
+    calc = DeePHFCalculator(method, backend="zvector", warm_start_z=True)
+    assert captured["grad"] == {"backend": "zvector", "retain_details": False}
+    assert captured["warm_start_z"] is True
+    assert calc.scanner.kwargs["warm_start_z"] is True
+    with pytest.raises(ValueError, match="warm_start_z requires analytic Z-vector forces"):
+        DeePHFCalculator(method, force_mode="central_finite_difference", warm_start_z=True)
+
+
+def test_zero_sensitivity_marks_z_start_skipped(monkeypatch):
+    import sys
+    import torch
+    from types import SimpleNamespace
+    from deepks.deephf.gpu_method import GPUUKSDeePHF
+
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    method = GPUUKSDeePHF.__new__(GPUUKSDeePHF)
+    method.reference = SimpleNamespace(mol=SimpleNamespace(natm=1))
+    method.response_options = {}
+    method._gradient = None
+    method._cache_token = object()
+    method._evaluate_model = Mock()
+    method._is_spin_model = False
+    method._sensitivity = torch.zeros((1, 2), dtype=torch.float64)
+    method._native_gradient_driver = Mock(
+        return_value=SimpleNamespace(kernel=lambda: np.zeros((1, 3)))
+    )
+    z_context = {}
+    grad = method._analytic_gradient(backend="zvector", z_context=z_context)
+    np.testing.assert_array_equal(grad, np.zeros((1, 3)))
+    assert z_context == {"z_start": "skipped"}
+    cached_context = {}
+    method._analytic_gradient(backend="zvector", z_context=cached_context)
+    assert cached_context == {}
+
+
+def test_scanner_accept_reference_is_atomic_on_copy_failure():
+    from types import SimpleNamespace
+    from deepks.deephf.gpu_scanner import GPUDeePHFGradientScanner
+
+    scanner = GPUDeePHFGradientScanner.__new__(GPUDeePHFGradientScanner)
+    old_ref = SimpleNamespace(mol=object())
+    old_density = np.eye(2)
+    old_occ = np.array([[1.0, 0.0], [1.0, 0.0]])
+    old_occupied = (np.ones((2, 1)), np.ones((2, 1)))
+    old_fp = "old-fp"
+    old_z = (np.zeros((2, 2)), np.zeros((2, 2)))
+    scanner._anchor_reference = old_ref
+    scanner._anchor_density = old_density
+    scanner._anchor_occupations = old_occ
+    scanner._anchor_occupied = old_occupied
+    scanner._anchor_state_fingerprint = old_fp
+    scanner._anchor_z = old_z
+    scanner._initial_method = object()
+
+    class FailingDensity:
+        def copy(self):
+            raise MemoryError("copy failed")
+
+    bad_ref = SimpleNamespace(mol=object(), make_rdm1=lambda: FailingDensity())
+    with pytest.raises(MemoryError, match="copy failed"):
+        scanner._accept_reference(
+            bad_ref, object(), np.array([[1.0, 0.0], [0.0, 1.0]]),
+            (np.zeros((2, 1)), np.zeros((2, 1))), "new-fp",
+        )
+    assert scanner._anchor_reference is old_ref
+    assert scanner._anchor_density is old_density
+    assert scanner._anchor_occupations is old_occ
+    assert scanner._anchor_occupied is old_occupied
+    assert scanner._anchor_state_fingerprint == old_fp
+    assert scanner._anchor_z is old_z
+
+
 @pytest.mark.gpu
 def test_scanner_advances_z_only_on_success(monkeypatch):
     """A failed trial must preserve both the previous electronic root and its Z."""
